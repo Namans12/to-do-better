@@ -10,6 +10,7 @@ import type { Todo } from "../types";
 import EmptyState from "./EmptyState";
 import { getActionErrorMessage } from "../utils/errors";
 import { REORDER_LAYOUT_TRANSITION } from "../utils/motion";
+import { measureAsync } from "../utils/perf";
 import {
   compareTodosForGroupOrder,
   isHighPriorityConnection,
@@ -24,6 +25,8 @@ export default function TodoList() {
     settings,
     refreshTodos,
     refreshConnections,
+    upsertTodoLocal,
+    setGroupTodosLocal,
     highlightTodoId,
     clearHighlightedTodo,
     reorderMode,
@@ -55,6 +58,7 @@ export default function TodoList() {
 
   const selectedGroup = groups.find((g) => g.id === selectedGroupId);
   const activeTodos = todos.filter((t) => !t.deleted_at);
+  const activeTodoIdSet = useMemo(() => new Set(activeTodos.map((todo) => todo.id)), [activeTodos]);
   const completedCount = activeTodos.filter((t) => t.is_completed).length;
 
   // Build a set of todo IDs that belong to a connection
@@ -64,9 +68,7 @@ export default function TodoList() {
     const groupConns: typeof connections = [];
 
     for (const conn of connections) {
-      const hasGroupTodo = conn.items.some((item) =>
-        activeTodos.some((t) => t.id === item.todo_id)
-      );
+      const hasGroupTodo = conn.items.some((item) => activeTodoIdSet.has(item.todo_id));
       if (hasGroupTodo) {
         groupConns.push(conn);
         for (const item of conn.items) {
@@ -75,7 +77,7 @@ export default function TodoList() {
       }
     }
     return { connectedTodoIds: ids, groupConnections: groupConns };
-  }, [connections, activeTodos]);
+  }, [activeTodoIdSet, connections]);
 
   // Solo todos = not part of any connection
   const soloTodos = activeTodos.filter((t) => !connectedTodoIds.has(t.id));
@@ -312,9 +314,19 @@ export default function TodoList() {
     }
     const updates = orderedTodoIds.map((id, idx) => ({ id, position: idx }));
     try {
+      const positionById = new Map(updates.map((item) => [item.id, item.position] as const));
+      const nextTodos = todos.map((todo) =>
+        positionById.has(todo.id)
+          ? {
+              ...todo,
+              position: positionById.get(todo.id) ?? todo.position,
+            }
+          : todo
+      );
+      setGroupTodosLocal(selectedGroupId, nextTodos);
       await todosApi.reorder(updates);
-      await refreshTodos();
     } catch (e: unknown) {
+      void refreshTodos().catch(() => undefined);
       toast.error(getActionErrorMessage("reorder tasks", e));
     }
   };
@@ -443,15 +455,18 @@ export default function TodoList() {
       return;
     }
     try {
-      await todosApi.create(
-        selectedGroupId,
-        title,
-        newDescription.trim() || undefined,
-        {
-          high_priority: newHighPriority,
-          reminder_at: reminderAt,
-        }
+      const created = await measureAsync("createTodo", () =>
+        todosApi.create(
+          selectedGroupId,
+          title,
+          newDescription.trim() || undefined,
+          {
+            high_priority: newHighPriority,
+            reminder_at: reminderAt,
+          }
+        )
       );
+      upsertTodoLocal(created);
       setNewTitle("");
       setNewDescription("");
       setNewHighPriority(false);
@@ -459,7 +474,6 @@ export default function TodoList() {
       setNewReminderDate("");
       setNewReminderTime("");
       setShowDescField(false);
-      await refreshTodos();
       requestAnimationFrame(() => {
         inputRef.current?.focus();
         inputRef.current?.select();
@@ -654,8 +668,6 @@ export default function TodoList() {
                     todo={todo}
                     connections={connections}
                     settings={settings}
-                    refreshTodos={refreshTodos}
-                    refreshConnections={refreshConnections}
                     isHighlighted={highlightTodoId === todo.id}
                     nextTodoId={nextSoloTodoIdById.get(todo.id) ?? null}
                     layoutId={`todo-${todo.id}`}
@@ -691,8 +703,6 @@ export default function TodoList() {
                     todo={todo}
                     connections={connections}
                     settings={settings}
-                    refreshTodos={refreshTodos}
-                    refreshConnections={refreshConnections}
                     isHighlighted={highlightTodoId === todo.id}
                     nextTodoId={nextSoloTodoIdById.get(todo.id) ?? null}
                     layoutId={`todo-${todo.id}`}
@@ -911,8 +921,6 @@ export default function TodoList() {
                       todo={todo}
                       connections={connections}
                       settings={settings}
-                      refreshTodos={refreshTodos}
-                      refreshConnections={refreshConnections}
                       isHighlighted={highlightTodoId === todo.id}
                       nextTodoId={nextSoloTodoIdById.get(todo.id) ?? null}
                       layoutId={`todo-${todo.id}`}

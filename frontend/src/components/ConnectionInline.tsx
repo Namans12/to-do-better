@@ -1,5 +1,6 @@
 import { memo, useEffect, useState } from "react";
 import { todosApi, connectionsApi } from "../api/client";
+import { useApp } from "../context/useApp";
 import type { Connection } from "../types";
 import { Check, Share2, Zap, ChevronDown, ChevronUp, Trash2, X } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
@@ -23,10 +24,10 @@ interface ConnectionInlineProps {
 function ConnectionInline({
   connection,
   highlightTodoId = null,
-  refreshTodos,
-  refreshConnections,
 }: ConnectionInlineProps) {
   const [expanded, setExpanded] = useState(false);
+  const { upsertTodoLocal, upsertConnectionLocal, removeConnectionsLocal } =
+    useApp();
   const { progress, is_fully_complete } = connection;
   const orderedItems = connection.kind === "branch" ? getBranchItemsPreorder(connection) : connection.items;
   const branchDepths = connection.kind === "branch" ? getBranchDepthByTodoId(connection) : new Map<string, number>();
@@ -53,9 +54,8 @@ function ConnectionInline({
 
   const handleToggle = async (todoId: string) => {
     try {
-      await todosApi.toggleComplete(todoId);
-      await refreshTodos();
-      await refreshConnections();
+      const updated = await todosApi.toggleComplete(todoId);
+      upsertTodoLocal(updated);
     } catch {
       toast.error("Failed to update");
     }
@@ -64,7 +64,7 @@ function ConnectionInline({
   const handleDeleteChain = async () => {
     try {
       await connectionsApi.delete(connection.id);
-      await refreshConnections();
+      removeConnectionsLocal([connection.id]);
       toast.success("Connection deleted");
     } catch {
       toast.error("Failed to delete connection");
@@ -73,8 +73,11 @@ function ConnectionInline({
 
   const handleRemoveItem = async (todoId: string) => {
     try {
-      await connectionsApi.removeItem(connection.id, todoId);
-      await refreshConnections();
+      const updated = await connectionsApi.removeItem(connection.id, todoId);
+      removeConnectionsLocal([connection.id]);
+      if (updated) {
+        upsertConnectionLocal(updated);
+      }
       toast.success("Removed from connection");
     } catch {
       toast.error("Failed to remove item");

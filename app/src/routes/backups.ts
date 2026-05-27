@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { eq } from "drizzle-orm";
 import { getDb } from "../db/connection.js";
-import { activityLogs, connectionItems, connections, groups, todos } from "../db/schema.js";
+import { activityLogs, connectionItems, connections, graphLayouts, groups, todos } from "../db/schema.js";
 import { logActivity } from "../lib/activity.js";
 import fs from "fs";
 import path from "path";
@@ -18,6 +18,7 @@ interface BackupFilePayload {
     connections: number;
     connection_items: number;
     activity_logs: number;
+    graph_layouts: number;
   };
   snapshot: {
     groups: typeof groups.$inferSelect[];
@@ -25,6 +26,7 @@ interface BackupFilePayload {
     connections: typeof connections.$inferSelect[];
     connection_items: typeof connectionItems.$inferSelect[];
     activity_logs: typeof activityLogs.$inferSelect[];
+    graph_layouts: typeof graphLayouts.$inferSelect[];
   };
 }
 
@@ -119,6 +121,7 @@ export function createBackupsRouter(dbOverride?: DbOverride) {
         connections: 0,
         connection_items: 0,
         activity_logs: 0,
+        graph_layouts: 0,
       },
       snapshot: {
         groups: drizzleDb.select().from(groups).all(),
@@ -126,6 +129,7 @@ export function createBackupsRouter(dbOverride?: DbOverride) {
         connections: drizzleDb.select().from(connections).all(),
         connection_items: drizzleDb.select().from(connectionItems).all(),
         activity_logs: drizzleDb.select().from(activityLogs).all(),
+        graph_layouts: drizzleDb.select().from(graphLayouts).all(),
       },
     };
 
@@ -135,6 +139,7 @@ export function createBackupsRouter(dbOverride?: DbOverride) {
       connections: snapshot.snapshot.connections.length,
       connection_items: snapshot.snapshot.connection_items.length,
       activity_logs: snapshot.snapshot.activity_logs.length,
+      graph_layouts: snapshot.snapshot.graph_layouts.length,
     };
 
     fs.writeFileSync(backupPath(backupId), JSON.stringify(snapshot, null, 2), "utf8");
@@ -170,6 +175,7 @@ export function createBackupsRouter(dbOverride?: DbOverride) {
       drizzleDb.delete(connectionItems).run();
       drizzleDb.delete(connections).run();
       drizzleDb.delete(activityLogs).run();
+      drizzleDb.delete(graphLayouts).run();
       drizzleDb.delete(todos).run();
       drizzleDb.delete(groups).run();
 
@@ -187,6 +193,9 @@ export function createBackupsRouter(dbOverride?: DbOverride) {
       }
       if (payload.snapshot.activity_logs.length > 0) {
         drizzleDb.insert(activityLogs).values(payload.snapshot.activity_logs).run();
+      }
+      if (payload.snapshot.graph_layouts.length > 0) {
+        drizzleDb.insert(graphLayouts).values(payload.snapshot.graph_layouts).run();
       }
     });
     transaction();

@@ -151,3 +151,110 @@ export function getConnectionSequenceLabel(
   }
   return `Step ${index + 1}`;
 }
+
+export function buildConnectionProgress(kind: ConnectionKind, items: ConnectionItem[]) {
+  const total = items.length;
+  const completed = items.filter((item) => item.is_completed === 1).length;
+
+  let blockedTitles: string[] = [];
+  let availableCount = items.filter((item) => item.is_completed !== 1).length;
+  let blockedCount = 0;
+  let nextAvailableItemId: string | null = null;
+  let nextUnlockTitle: string | null = null;
+  let criticalPathLength = 0;
+
+  if (kind === "related") {
+    const next = items.find((item) => item.is_completed !== 1) ?? null;
+    nextAvailableItemId = next?.todo_id ?? null;
+    criticalPathLength = Math.max(0, total - completed);
+  } else if (kind === "branch") {
+    const ordered = getBranchItemsPreorder({
+      id: "branch-progress",
+      name: null,
+      kind: "branch",
+      items,
+      progress: {
+        total: 0,
+        completed: 0,
+        percentage: 0,
+        blocked_count: 0,
+        available_count: 0,
+        next_available_item_id: null,
+      },
+      is_fully_complete: false,
+      created_at: "",
+    });
+    const byTodoId = new Map(items.map((item) => [item.todo_id, item] as const));
+    const available = ordered.filter((item) => {
+      if (item.is_completed === 1) return false;
+      let parentId = item.parent_todo_id;
+      while (parentId) {
+        const parent = byTodoId.get(parentId);
+        if (!parent || parent.is_completed !== 1) return false;
+        parentId = parent.parent_todo_id;
+      }
+      return true;
+    });
+    const availableIds = new Set(available.map((item) => item.todo_id));
+    const blocked = ordered.filter((item) => item.is_completed !== 1 && !availableIds.has(item.todo_id));
+    const incompleteIds = new Set(items.filter((item) => item.is_completed !== 1).map((item) => item.todo_id));
+    const longestPath = (parentTodoId: string | null): number => {
+      let best = 0;
+      for (const child of items
+        .filter((item) => {
+          const effectiveParent =
+            item.parent_todo_id ?? (ordered[0]?.todo_id === item.todo_id ? null : ordered[0]?.todo_id ?? null);
+          return effectiveParent === parentTodoId;
+        })
+        .sort((a, b) => a.position - b.position)) {
+        const selfCost = incompleteIds.has(child.todo_id) ? 1 : 0;
+        best = Math.max(best, selfCost + longestPath(child.todo_id));
+      }
+      return best;
+    };
+    nextAvailableItemId = available[0]?.todo_id ?? null;
+    availableCount = available.length;
+    blockedTitles = blocked.map((item) => item.title);
+    blockedCount = blockedTitles.length;
+    nextUnlockTitle = blockedTitles[0] ?? null;
+    criticalPathLength = longestPath(null);
+  } else {
+    const firstIncompleteIndex = items.findIndex((item) => item.is_completed !== 1);
+    if (firstIncompleteIndex === -1) {
+      availableCount = 0;
+      blockedCount = 0;
+    } else {
+      const next = items[firstIncompleteIndex] ?? null;
+      nextAvailableItemId = next?.todo_id ?? null;
+      blockedTitles = items
+        .slice(firstIncompleteIndex + 1)
+        .filter((item) => item.is_completed !== 1)
+        .map((item) => item.title);
+      blockedCount = blockedTitles.length;
+      availableCount = 1;
+      nextUnlockTitle = blockedTitles[0] ?? null;
+      criticalPathLength = items.slice(firstIncompleteIndex).filter((item) => item.is_completed !== 1).length;
+    }
+  }
+
+  return {
+    total,
+    completed,
+    percentage: total > 0 ? Math.round((completed / total) * 100) : 0,
+    blocked_count: blockedCount,
+    available_count: availableCount,
+    next_available_item_id: nextAvailableItemId,
+    blocked_titles: blockedTitles,
+    next_unlock_title: nextUnlockTitle,
+    critical_path_length: criticalPathLength,
+  };
+}
+
+export function rebuildConnection(connection: Connection): Connection {
+  const progress = buildConnectionProgress(connection.kind, connection.items);
+  return {
+    ...connection,
+    progress,
+    is_fully_complete: connection.items.length > 0 && connection.items.every((item) => item.is_completed === 1),
+  };
+}

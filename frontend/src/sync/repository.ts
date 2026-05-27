@@ -4,6 +4,8 @@ import type {
   Connection,
   ConnectionItem,
   ConnectionKind,
+  GraphLayout,
+  GraphNodePosition,
   Group,
   Todo,
   TrashGroup,
@@ -59,6 +61,13 @@ type ActivityRow = {
   summary: string;
   payload_json: string | null;
   created_at: string;
+};
+
+type GraphLayoutRow = {
+  group_id: string;
+  user_id: string;
+  positions_json: Record<string, GraphNodePosition> | string | null;
+  updated_at: string;
 };
 
 type SearchFilters = {
@@ -319,6 +328,26 @@ function normalizeActivity(row: ActivityRow): ActivityLog {
     payload_json: row.payload_json,
     payload: parsePayload(row.payload_json),
     created_at: row.created_at,
+  };
+}
+
+function parseGraphPositions(value: GraphLayoutRow["positions_json"]) {
+  if (!value) return {};
+  if (typeof value === "string") {
+    try {
+      return JSON.parse(value) as Record<string, GraphNodePosition>;
+    } catch {
+      return {};
+    }
+  }
+  return value;
+}
+
+function normalizeGraphLayout(row: GraphLayoutRow): GraphLayout {
+  return {
+    group_id: row.group_id,
+    positions: parseGraphPositions(row.positions_json),
+    updated_at: row.updated_at,
   };
 }
 
@@ -680,6 +709,38 @@ async function writeRemoteActivity(
   if (error) {
     console.warn("Live sync activity write failed; continuing without blocking the main action.", error);
   }
+}
+
+async function getGraphLayoutRemote(groupId: string) {
+  if (!supabase) throw new Error("Supabase sync is not configured.");
+  const userId = await requireUserId();
+  const { data, error } = await supabase
+    .from("graph_layouts")
+    .select("group_id,user_id,positions_json,updated_at")
+    .eq("group_id", groupId)
+    .eq("user_id", userId)
+    .maybeSingle();
+  if (error) throw error;
+  return data ? normalizeGraphLayout(data as GraphLayoutRow) : null;
+}
+
+async function upsertGraphLayoutRemote(groupId: string, positions: Record<string, GraphNodePosition>) {
+  if (!supabase) throw new Error("Supabase sync is not configured.");
+  const userId = await requireUserId();
+  const updatedAt = nowIso();
+  const row = {
+    group_id: groupId,
+    user_id: userId,
+    positions_json: positions,
+    updated_at: updatedAt,
+  };
+  const { error } = await supabase.from("graph_layouts").upsert(row, { onConflict: "group_id" });
+  if (error) throw error;
+  return {
+    group_id: groupId,
+    positions,
+    updated_at: updatedAt,
+  } satisfies GraphLayout;
 }
 
 async function queueOperation(operation: Omit<PendingOperation, "id" | "createdAt">) {
@@ -1598,6 +1659,12 @@ async function applyQueuedOperation(operation: PendingOperation) {
     case "connection.delete":
       await deleteConnectionRemote(operation.payload.id as string);
       return;
+    case "graphLayout.upsert":
+      await upsertGraphLayoutRemote(
+        operation.payload.groupId as string,
+        operation.payload.positions as Record<string, GraphNodePosition>
+      );
+      return;
   }
 }
 
@@ -1671,6 +1738,9 @@ export function subscribeToRealtime(onInvalidate: () => void) {
       scheduleRealtimeRefresh();
     })
     .on("postgres_changes", { event: "*", schema: "public", table: "connection_items" }, () => {
+      scheduleRealtimeRefresh();
+    })
+    .on("postgres_changes", { event: "*", schema: "public", table: "graph_layouts" }, () => {
       scheduleRealtimeRefresh();
     })
     .on("postgres_changes", { event: "*", schema: "public", table: "activity_logs" }, () => {
@@ -2328,6 +2398,7 @@ export const syncedConnectionsApi = {
     withOfflineFallback(
       async () => {
         await addConnectionItemRemote(connectionId, todoId, parentTodoId);
+        let nextConnection: Connection | null = null;
         const snapshot = await getSnapshot();
         const todo = snapshot.todos.find((item) => item.id === todoId);
         if (!todo) throw new Error("Task not found.");
@@ -2380,14 +2451,17 @@ export const syncedConnectionsApi = {
               position: insertPosition,
             };
             const itemsNext = [...shifted, nextItem].sort((a, b) => a.position - b.position);
-            return {
+            nextConnection = {
               ...connection,
               items: itemsNext,
               progress: buildConnectionProgress(connection.kind, itemsNext),
               is_fully_complete: itemsNext.length > 0 && itemsNext.every((item) => item.is_completed === 1),
             };
+            return nextConnection;
           });
         });
+        if (!nextConnection) throw new Error("Connection not found.");
+        return nextConnection;
       },
       async () => {
         const snapshot = await getSnapshot();
@@ -2396,6 +2470,7 @@ export const syncedConnectionsApi = {
         if (snapshot.connections.some((connection) => connection.items.some((item) => item.todo_id === todoId))) {
           throw new Error("This task is already in another connection.");
         }
+        let nextConnection: Connection | null = null;
         await mutateSnapshot((draft) => {
           draft.connections = draft.connections.map((connection) => {
             if (connection.id !== connectionId) return connection;
@@ -2447,17 +2522,20 @@ export const syncedConnectionsApi = {
                 position: insertPosition,
               },
             ].sort((a, b) => a.position - b.position);
-            return {
+            nextConnection = {
               ...connection,
               items: itemsNext,
               progress: buildConnectionProgress(connection.kind, itemsNext),
             };
+            return nextConnection;
           });
         });
         await queueOperation({
           kind: "connection.addItem",
           payload: { connectionId, todoId, parentTodoId: parentTodoId ?? null },
         });
+        if (!nextConnection) throw new Error("Connection not found.");
+        return nextConnection;
       }
     ),
   merge: async (fromTodoId: string, toTodoId: string) =>
@@ -2625,6 +2703,7 @@ export const syncedConnectionsApi = {
     withOfflineFallback(
       async () => {
         await removeConnectionItemRemote(connectionId, todoId);
+        let nextConnection: Connection | null = null;
         await mutateSnapshot((draft) => {
           draft.connections = draft.connections
             .map((connection) => {
@@ -2642,7 +2721,16 @@ export const syncedConnectionsApi = {
               const items = connection.items
                 .filter((item) => item.todo_id !== todoId)
                 .map((item, index) => ({ ...item, position: index }));
-              return {
+              nextConnection =
+                items.length >= 2
+                  ? {
+                      ...connection,
+                      items,
+                      progress: buildConnectionProgress(connection.kind, items),
+                      is_fully_complete: items.length > 0 && items.every((item) => item.is_completed === 1),
+                    }
+                  : null;
+              return nextConnection ?? {
                 ...connection,
                 items,
                 progress: buildConnectionProgress(connection.kind, items),
@@ -2651,8 +2739,10 @@ export const syncedConnectionsApi = {
             })
             .filter((connection) => connection.items.length >= 2);
         });
+        return nextConnection;
       },
       async () => {
+        let nextConnection: Connection | null = null;
         await mutateSnapshot((draft) => {
           draft.connections = draft.connections
             .map((connection) => {
@@ -2670,7 +2760,15 @@ export const syncedConnectionsApi = {
               const items = connection.items
                 .filter((item) => item.todo_id !== todoId)
                 .map((item, index) => ({ ...item, position: index }));
-              return {
+              nextConnection =
+                items.length >= 2
+                  ? {
+                      ...connection,
+                      items,
+                      progress: buildConnectionProgress(connection.kind, items),
+                    }
+                  : null;
+              return nextConnection ?? {
                 ...connection,
                 items,
                 progress: buildConnectionProgress(connection.kind, items),
@@ -2682,6 +2780,7 @@ export const syncedConnectionsApi = {
           kind: "connection.removeItem",
           payload: { connectionId, todoId },
         });
+        return nextConnection;
       }
     ),
   delete: async (id: string) =>
@@ -2700,6 +2799,30 @@ export const syncedConnectionsApi = {
           kind: "connection.delete",
           payload: { id },
         });
+      }
+    ),
+};
+
+export const syncedGraphLayoutsApi = {
+  get: async (groupId: string) =>
+    withOfflineFallback(
+      async () => getGraphLayoutRemote(groupId),
+      async () => null
+    ),
+  upsert: async (groupId: string, positions: Record<string, GraphNodePosition>) =>
+    withOfflineFallback(
+      async () => upsertGraphLayoutRemote(groupId, positions),
+      async () => {
+        const layout = {
+          group_id: groupId,
+          positions,
+          updated_at: nowIso(),
+        } satisfies GraphLayout;
+        await queueOperation({
+          kind: "graphLayout.upsert",
+          payload: { groupId, positions },
+        });
+        return layout;
       }
     ),
 };

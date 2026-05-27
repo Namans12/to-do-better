@@ -27,7 +27,7 @@ export default function ConnectionModal({
     { value: "branch", label: "Branch", hint: "A split or fork in work." },
     { value: "related", label: "Related", hint: "Connected, but not strictly ordered." },
   ];
-  const { groups, connections, allTodos: cachedTodos, ensureAllTodosLoaded, refreshConnections } = useApp();
+  const { groups, connections, allTodos: cachedTodos, ensureAllTodosLoaded, upsertConnectionLocal } = useApp();
   const [selectedTodos, setSelectedTodos] = useState<Todo[]>([]);
   const [allTodos, setAllTodos] = useState<Todo[]>([]);
   const [connectionName, setConnectionName] = useState("");
@@ -101,8 +101,8 @@ export default function ConnectionModal({
     setLoading(true);
     try {
       const todoIds = selectedTodos.map((t) => t.id);
-      await connectionsApi.create(todoIds, connectionName.trim() || undefined, connectionKind);
-      await refreshConnections();
+      const created = await connectionsApi.create(todoIds, connectionName.trim() || undefined, connectionKind);
+      upsertConnectionLocal(created);
       toast.success("Connection created!");
       onCreated?.();
       onClose();

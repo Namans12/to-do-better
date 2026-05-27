@@ -3,6 +3,8 @@ import type {
   BackupSnapshot,
   Connection,
   ConnectionKind,
+  GraphLayout,
+  GraphNodePosition,
   Group,
   RecurrenceRule,
   SyncPackage,
@@ -15,6 +17,7 @@ import { isSupabaseSyncEnabled } from "../sync/config";
 import {
   syncedActivityApi,
   syncedConnectionsApi,
+  syncedGraphLayoutsApi,
   syncedGroupsApi,
   syncedSearchApi,
   syncedTodosApi,
@@ -161,7 +164,7 @@ const restConnectionsApi = {
       body: JSON.stringify(data),
     }),
   addItem: (connectionId: string, todoId: string, parentTodoId?: string | null) =>
-    request<void>(`/connections/${connectionId}/items`, {
+    request<Connection>(`/connections/${connectionId}/items`, {
       method: "POST",
       body: JSON.stringify({ todoId, parentTodoId }),
     }),
@@ -184,11 +187,20 @@ const restConnectionsApi = {
       body: JSON.stringify({ todoIds }),
     }),
   removeItem: (connectionId: string, todoId: string) =>
-    request<void>(`/connections/${connectionId}/items/${todoId}`, {
+    request<Connection | null>(`/connections/${connectionId}/items/${todoId}`, {
       method: "DELETE",
     }),
   delete: (id: string) =>
     request<void>(`/connections/${id}`, { method: "DELETE" }),
+};
+
+const restGraphLayoutsApi = {
+  get: (groupId: string) => request<GraphLayout | null>(`/graph-layouts/${groupId}`),
+  upsert: (groupId: string, positions: Record<string, GraphNodePosition>) =>
+    request<GraphLayout>(`/graph-layouts/${groupId}`, {
+      method: "PUT",
+      body: JSON.stringify({ positions }),
+    }),
 };
 
 export interface SearchResult {
@@ -247,6 +259,7 @@ const restActivityApi = {
 export const groupsApi = isSupabaseSyncEnabled ? syncedGroupsApi : restGroupsApi;
 export const todosApi = isSupabaseSyncEnabled ? syncedTodosApi : restTodosApi;
 export const connectionsApi = isSupabaseSyncEnabled ? syncedConnectionsApi : restConnectionsApi;
+export const graphLayoutsApi = isSupabaseSyncEnabled ? syncedGraphLayoutsApi : restGraphLayoutsApi;
 export const searchApi = isSupabaseSyncEnabled ? syncedSearchApi : restSearchApi;
 export const trashApi = isSupabaseSyncEnabled ? syncedTrashApi : restTrashApi;
 export const activityApi = isSupabaseSyncEnabled ? syncedActivityApi : restActivityApi;

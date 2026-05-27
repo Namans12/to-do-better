@@ -41,7 +41,7 @@ export default function TodoHistoryModal({
   todo: Todo;
   open: boolean;
   onClose: () => void;
-  onRestored: () => Promise<void> | void;
+  onRestored: (todo: Todo) => Promise<void> | void;
 }) {
   const [history, setHistory] = useState<ActivityLog[]>([]);
   const [backups, setBackups] = useState<BackupSnapshot[]>([]);
@@ -95,8 +95,8 @@ export default function TodoHistoryModal({
     if (isSupabaseSyncEnabled) return;
     if (!previewBackupId) return;
     try {
-      await backupsApi.restoreTask(previewBackupId, todo.id);
-      await onRestored();
+      const restoredTodo = await backupsApi.restoreTask(previewBackupId, todo.id);
+      await onRestored(restoredTodo);
       toast.success("Task restored from backup");
       onClose();
     } catch (error) {

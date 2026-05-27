@@ -31,7 +31,14 @@ import {
 import { PROGRESS_BAR_WIDTH_TRANSITION_MS, REORDER_LAYOUT_TRANSITION } from "../utils/motion";
 
 export default function ConnectionView() {
-  const { refreshTodos, refreshConnections, connections, loading: appLoading } = useApp();
+  const {
+    refreshConnections,
+    connections,
+    loading: appLoading,
+    upsertTodoLocal,
+    upsertConnectionLocal,
+    removeConnectionsLocal,
+  } = useApp();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [editKind, setEditKind] = useState<ConnectionKind>("sequence");
@@ -40,8 +47,8 @@ export default function ConnectionView() {
 
   const handleRename = async (id: string) => {
     try {
-      await connectionsApi.update(id, { name: editName.trim() || null, kind: editKind });
-      await refreshConnections();
+      const updated = await connectionsApi.update(id, { name: editName.trim() || null, kind: editKind });
+      upsertConnectionLocal(updated);
       setEditingId(null);
       toast.success("Updated");
     } catch {
@@ -52,7 +59,7 @@ export default function ConnectionView() {
   const handleDelete = async (id: string) => {
     try {
       await connectionsApi.delete(id);
-      await refreshConnections();
+      removeConnectionsLocal([id]);
       toast.success("Connection removed");
     } catch (error) {
       toast.error(getActionErrorMessage("delete the connection", error));
@@ -61,8 +68,8 @@ export default function ConnectionView() {
 
   const handleToggleTodo = async (todoId: string) => {
     try {
-      await todosApi.toggleComplete(todoId);
-      void Promise.all([refreshConnections(), refreshTodos()]).catch(() => undefined);
+      const updated = await todosApi.toggleComplete(todoId);
+      upsertTodoLocal(updated);
     } catch (error) {
       toast.error(getActionErrorMessage("update the task", error));
     }
@@ -70,8 +77,11 @@ export default function ConnectionView() {
 
   const handleRemoveItem = async (connectionId: string, todoId: string) => {
     try {
-      await connectionsApi.removeItem(connectionId, todoId);
-      void refreshConnections().catch(() => undefined);
+      const updated = await connectionsApi.removeItem(connectionId, todoId);
+      removeConnectionsLocal([connectionId]);
+      if (updated) {
+        upsertConnectionLocal(updated);
+      }
       toast.success("Removed from connection");
     } catch (error) {
       toast.error(getActionErrorMessage("remove the task from the connection", error));
@@ -154,7 +164,6 @@ export default function ConnectionView() {
       <ConnectionModal
         isOpen={modalOpen}
         onClose={() => setModalOpen(false)}
-        onCreated={refreshConnections}
       />
     </div>
   );
@@ -183,7 +192,6 @@ function ConnectionCard({
   isEditing,
   editName,
   editKind,
-  refreshConnections,
   onStartEdit,
   onCancelEdit,
   onSaveEdit,
@@ -193,6 +201,7 @@ function ConnectionCard({
   onToggleTodo,
   onRemoveItem,
 }: ConnectionCardProps) {
+  const { upsertConnectionLocal } = useApp();
   const { progress, is_fully_complete } = connection;
   const [reorderMode, setReorderMode] = useState(false);
   const [reorderItems, setReorderItems] = useState<string[]>([]);
@@ -239,8 +248,8 @@ function ConnectionCard({
 
   const persistReorder = async (todoIds: string[]) => {
     try {
-      await connectionsApi.reorderItems(connection.id, todoIds);
-      void refreshConnections().catch(() => undefined);
+      const updated = await connectionsApi.reorderItems(connection.id, todoIds);
+      upsertConnectionLocal(updated);
       toast.success("Reordered");
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : "Failed to reorder");

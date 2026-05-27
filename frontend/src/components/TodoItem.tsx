@@ -1,5 +1,6 @@
 import { memo, useState, useRef, useEffect } from "react";
 import { todosApi } from "../api/client";
+import { useApp } from "../context/useApp";
 import type { AppSettings, Connection, Todo } from "../types";
 import {
   Trash2,
@@ -23,8 +24,6 @@ interface TodoItemProps {
   todo: Todo;
   connections: Connection[];
   settings: AppSettings;
-  refreshTodos: () => Promise<void>;
-  refreshConnections: () => Promise<void>;
   isHighlighted?: boolean;
   nextTodoId?: string | null;
   layoutId?: string;
@@ -55,8 +54,6 @@ function TodoItem({
   todo,
   connections,
   settings,
-  refreshTodos,
-  refreshConnections,
   isHighlighted = false,
   nextTodoId = null,
   layoutId,
@@ -75,6 +72,7 @@ function TodoItem({
   const [descriptionMode, setDescriptionMode] = useState(false);
   const [notesExpanded, setNotesExpanded] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const { upsertTodoLocal, removeTodoLocal } = useApp();
   const titleRef = useRef<HTMLInputElement>(null);
   const descRef = useRef<HTMLTextAreaElement>(null);
   const editDescRef = useRef<HTMLTextAreaElement>(null);
@@ -118,11 +116,11 @@ function TodoItem({
     const nextCompleted = !optimisticCompleted;
     setOptimisticCompleted(nextCompleted);
     try {
-      await todosApi.toggleComplete(todo.id);
+      const updated = await todosApi.toggleComplete(todo.id);
+      upsertTodoLocal(updated);
       setTimeout(() => {
         setIsChecking(false);
       }, 220);
-      void Promise.all([refreshTodos(), refreshConnections()]).catch(() => undefined);
     } catch (error) {
       setOptimisticCompleted((prev) => !prev);
       toast.error(getActionErrorMessage("update the task", error));
@@ -141,8 +139,7 @@ function TodoItem({
     }
     try {
       await todosApi.delete(todo.id);
-      await refreshTodos();
-      await refreshConnections();
+      removeTodoLocal(todo.id);
       toast.success("Moved to trash");
     } catch {
       toast.error(getActionErrorMessage("move the task to trash", new Error("Delete failed")));
@@ -172,14 +169,14 @@ function TodoItem({
       return;
     }
     try {
-      await todosApi.update(todo.id, {
+      const updated = await todosApi.update(todo.id, {
         title,
         description: descriptionValue,
         high_priority: editHighPriority,
         reminder_at: reminderAt,
         recurrence_rule: editRecurrenceRule ? (editRecurrenceRule as "daily" | "weekly" | "monthly") : null,
       });
-      await refreshTodos();
+      upsertTodoLocal(updated);
       setIsEditing(false);
       if (opts?.focusNext) {
         if (nextTodoId) {
@@ -202,10 +199,10 @@ function TodoItem({
     try {
       const cleanedDesc = editDesc.trim();
       const descriptionValue = cleanedDesc.length > 0 ? cleanedDesc : null;
-      await todosApi.update(todo.id, {
+      const updated = await todosApi.update(todo.id, {
         description: descriptionValue,
       });
-      await refreshTodos();
+      upsertTodoLocal(updated);
       setDescriptionMode(false);
     } catch {
       toast.error(getActionErrorMessage("save the notes", new Error("Save failed")));
@@ -225,10 +222,10 @@ function TodoItem({
     lines[lineIndex] = toggled;
 
     try {
-      await todosApi.update(todo.id, {
+      const updated = await todosApi.update(todo.id, {
         description: lines.join("\n"),
       });
-      await refreshTodos();
+      upsertTodoLocal(updated);
     } catch (error) {
       toast.error(getActionErrorMessage("update the checklist item", error));
     }
@@ -682,9 +679,8 @@ function TodoItem({
         todo={todo}
         open={historyOpen}
         onClose={() => setHistoryOpen(false)}
-        onRestored={async () => {
-          await refreshTodos();
-          await refreshConnections();
+        onRestored={async (restoredTodo) => {
+          upsertTodoLocal(restoredTodo, { selectGroup: restoredTodo.group_id !== todo.group_id });
         }}
       />
     </div>
@@ -696,8 +692,6 @@ function areTodoItemPropsEqual(prev: TodoItemProps, next: TodoItemProps) {
     prev.todo === next.todo &&
     prev.connections === next.connections &&
     prev.settings === next.settings &&
-    prev.refreshTodos === next.refreshTodos &&
-    prev.refreshConnections === next.refreshConnections &&
     prev.isHighlighted === next.isHighlighted &&
     prev.nextTodoId === next.nextTodoId &&
     prev.layoutId === next.layoutId &&

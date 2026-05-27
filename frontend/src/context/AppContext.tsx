@@ -28,6 +28,9 @@ import {
   subscribeToRealtime,
 } from "../sync/repository";
 import {
+  rebuildConnection,
+} from "../utils/connectionKinds";
+import {
   clearStoredPasscode,
   hashPasscode,
   isPasscodeUnlockedForSession,
@@ -89,6 +92,13 @@ interface AppContextType extends AppState {
   refreshTodos: () => Promise<void>;
   refreshConnections: () => Promise<void>;
   ensureAllTodosLoaded: () => Promise<Todo[]>;
+  upsertGroupLocal: (group: Group, options?: { select?: boolean }) => void;
+  removeGroupLocal: (groupId: string) => void;
+  upsertTodoLocal: (todo: Todo, options?: { selectGroup?: boolean }) => void;
+  setGroupTodosLocal: (groupId: string, todos: Todo[]) => void;
+  removeTodoLocal: (todoId: string) => void;
+  upsertConnectionLocal: (connection: Connection) => void;
+  removeConnectionsLocal: (connectionIds: string[]) => void;
   setSidebarOpen: (open: boolean) => void;
   stopReminderAlarm: () => Promise<void>;
   updateSettings: (settings: Partial<AppSettings>) => void;
@@ -224,13 +234,21 @@ function getTodoActivityTimestamp(todo: Todo): number {
   return latest;
 }
 
-function getGroupActivityTimestamp(group: Group, todos: Todo[]): number {
-  let latest = 0;
+function buildGroupActivityMap(todos: Todo[]): Map<string, number> {
+  const latestByGroupId = new Map<string, number>();
   for (const todo of todos) {
-    if (todo.group_id !== group.id || todo.deleted_at) continue;
+    if (todo.deleted_at) continue;
     const activity = getTodoActivityTimestamp(todo);
-    if (activity > latest) latest = activity;
+    const current = latestByGroupId.get(todo.group_id) ?? 0;
+    if (activity > current) {
+      latestByGroupId.set(todo.group_id, activity);
+    }
   }
+  return latestByGroupId;
+}
+
+function getGroupActivityTimestamp(group: Group, latestByGroupId: Map<string, number>): number {
+  const latest = latestByGroupId.get(group.id) ?? 0;
   if (latest > 0) return latest;
   const fallbackUpdated = Date.parse(group.updated_at);
   if (!Number.isNaN(fallbackUpdated)) return fallbackUpdated;
@@ -238,13 +256,24 @@ function getGroupActivityTimestamp(group: Group, todos: Todo[]): number {
   return Number.isNaN(fallbackCreated) ? 0 : fallbackCreated;
 }
 
-function sortGroupsByRecentActivity(groups: Group[], todos: Todo[]): Group[] {
+function sortGroupsByRecentActivity(groups: Group[], latestByGroupId: Map<string, number>): Group[] {
   return [...groups].sort((a, b) => {
-    const aActivity = getGroupActivityTimestamp(a, todos);
-    const bActivity = getGroupActivityTimestamp(b, todos);
+    const aActivity = getGroupActivityTimestamp(a, latestByGroupId);
+    const bActivity = getGroupActivityTimestamp(b, latestByGroupId);
     if (aActivity !== bActivity) return bActivity - aActivity;
     return a.position - b.position;
   });
+}
+
+function buildTodosCacheByGroup(todos: Todo[]): Record<string, Todo[]> {
+  const cache: Record<string, Todo[]> = {};
+  for (const todo of todos) {
+    if (!cache[todo.group_id]) {
+      cache[todo.group_id] = [];
+    }
+    cache[todo.group_id]!.push(todo);
+  }
+  return cache;
 }
 
 export function AppProvider({ children }: { children: ReactNode }) {
@@ -289,6 +318,192 @@ export function AppProvider({ children }: { children: ReactNode }) {
     stateRef.current = state;
   }, [state]);
 
+  const rebuildStateWithCache = useCallback(
+    (input: AppState, cacheOverride?: Record<string, Todo[]>) => {
+      const cache = cacheOverride ?? todosCacheRef.current;
+      const mergedTodos = buildAllTodosSnapshot(
+        input.groups,
+        input.selectedGroupId,
+        input.todos,
+        cache
+      );
+      const sortedGroups = sortGroupsByRecentActivity(input.groups, buildGroupActivityMap(mergedTodos));
+      const selectedExists = !!(
+        input.selectedGroupId && sortedGroups.some((group) => group.id === input.selectedGroupId)
+      );
+      const selectedGroupId = selectedExists ? input.selectedGroupId : sortedGroups[0]?.id ?? null;
+      const visibleTodos =
+        selectedGroupId === input.selectedGroupId
+          ? input.todos
+          : selectedGroupId
+          ? cache[selectedGroupId] ?? []
+          : [];
+      return {
+        ...input,
+        groups: sortedGroups,
+        selectedGroupId,
+        todos: visibleTodos,
+        allTodos: mergedTodos,
+      };
+    },
+    []
+  );
+
+  const upsertGroupLocal = useCallback(
+    (group: Group, options?: { select?: boolean }) => {
+      setState((s) => {
+        const groups =
+          s.groups.some((item) => item.id === group.id)
+            ? s.groups.map((item) => (item.id === group.id ? group : item))
+            : [...s.groups, group];
+        return rebuildStateWithCache({
+          ...s,
+          groups,
+          selectedGroupId: options?.select ? group.id : s.selectedGroupId,
+        });
+      });
+    },
+    [rebuildStateWithCache]
+  );
+
+  const removeGroupLocal = useCallback(
+    (groupId: string) => {
+      const nextCache = { ...todosCacheRef.current };
+      delete nextCache[groupId];
+      todosCacheRef.current = nextCache;
+      setState((s) => {
+        const groups = s.groups.filter((group) => group.id !== groupId);
+        const visibleTodos = s.selectedGroupId === groupId ? [] : s.todos;
+        const removedTodoIds = new Set(
+          s.allTodos.filter((todo) => todo.group_id === groupId).map((todo) => todo.id)
+        );
+        const connections = s.connections
+          .map((connection) =>
+            rebuildConnection({
+              ...connection,
+              items: connection.items.filter((item) => !removedTodoIds.has(item.todo_id)),
+            })
+          )
+          .filter((connection) => connection.items.length >= 2);
+        return rebuildStateWithCache({
+          ...s,
+          groups,
+          selectedGroupId: s.selectedGroupId === groupId ? null : s.selectedGroupId,
+          todos: visibleTodos,
+          connections,
+        }, nextCache);
+      });
+    },
+    [rebuildStateWithCache]
+  );
+
+  const upsertTodoLocal = useCallback(
+    (todo: Todo, options?: { selectGroup?: boolean }) => {
+      const groupId = todo.group_id;
+      const cache = {
+        ...todosCacheRef.current,
+        [groupId]: (() => {
+          const current = todosCacheRef.current[groupId] ?? [];
+          const next = current.some((item) => item.id === todo.id)
+            ? current.map((item) => (item.id === todo.id ? todo : item))
+            : [...current, todo];
+          return next.sort((a, b) => a.position - b.position);
+        })(),
+      };
+      todosCacheRef.current = cache;
+      setState((s) => {
+        const selectedGroupId = options?.selectGroup ? groupId : s.selectedGroupId;
+        const visibleTodos = selectedGroupId === groupId ? cache[groupId] ?? [] : s.todos;
+        return rebuildStateWithCache({
+          ...s,
+          selectedGroupId,
+          todos: visibleTodos,
+          connections: s.connections.map((connection) =>
+            rebuildConnection({
+              ...connection,
+              items: connection.items.map((item) =>
+                item.todo_id === todo.id
+                  ? {
+                      ...item,
+                      title: todo.title,
+                      is_completed: todo.is_completed,
+                      high_priority: todo.high_priority,
+                      completed_at: todo.completed_at,
+                      created_at: todo.created_at,
+                    }
+                  : item
+              ),
+            })
+          ),
+        }, cache);
+      });
+    },
+    [rebuildStateWithCache]
+  );
+
+  const setGroupTodosLocal = useCallback(
+    (groupId: string, todos: Todo[]) => {
+      const cache = {
+        ...todosCacheRef.current,
+        [groupId]: [...todos].sort((a, b) => a.position - b.position),
+      };
+      todosCacheRef.current = cache;
+      setState((s) => {
+        const visibleTodos = s.selectedGroupId === groupId ? cache[groupId] ?? [] : s.todos;
+        return rebuildStateWithCache({
+          ...s,
+          todos: visibleTodos,
+        }, cache);
+      });
+    },
+    [rebuildStateWithCache]
+  );
+
+  const removeTodoLocal = useCallback(
+    (todoId: string) => {
+      const nextCache = Object.fromEntries(
+        Object.entries(todosCacheRef.current).map(([groupId, todos]) => [
+          groupId,
+          todos.filter((todo) => todo.id !== todoId),
+        ])
+      );
+      todosCacheRef.current = nextCache;
+      setState((s) => {
+        const connections = s.connections
+          .map((connection) =>
+            rebuildConnection({
+              ...connection,
+              items: connection.items.filter((item) => item.todo_id !== todoId),
+            })
+          )
+          .filter((connection) => connection.items.length >= 2);
+        return rebuildStateWithCache({
+          ...s,
+          todos: s.todos.filter((todo) => todo.id !== todoId),
+          connections,
+        }, nextCache);
+      });
+    },
+    [rebuildStateWithCache]
+  );
+
+  const upsertConnectionLocal = useCallback((connection: Connection) => {
+    setState((s) => ({
+      ...s,
+      connections: s.connections.some((item) => item.id === connection.id)
+        ? s.connections.map((item) => (item.id === connection.id ? rebuildConnection(connection) : item))
+        : [...s.connections, rebuildConnection(connection)],
+    }));
+  }, []);
+
+  const removeConnectionsLocal = useCallback((connectionIds: string[]) => {
+    const ids = new Set(connectionIds);
+    setState((s) => ({
+      ...s,
+      connections: s.connections.filter((connection) => !ids.has(connection.id)),
+    }));
+  }, []);
+
   const refreshGroups = useCallback(async () => {
     if (isSupabaseSyncEnabled && !stateRef.current.session) {
       setState((s) => ({
@@ -323,7 +538,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           nextState.todos,
           todosCacheRef.current
         );
-        const sortedGroups = sortGroupsByRecentActivity(nextState.groups, mergedTodos);
+        const sortedGroups = sortGroupsByRecentActivity(nextState.groups, buildGroupActivityMap(mergedTodos));
         const selectedExistsAfterSort = !!(
           nextState.selectedGroupId && sortedGroups.some((g) => g.id === nextState.selectedGroupId)
         );
@@ -371,7 +586,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           nextState.todos,
           todosCacheRef.current
         );
-        const sortedGroups = sortGroupsByRecentActivity(nextState.groups, mergedTodos);
+        const sortedGroups = sortGroupsByRecentActivity(nextState.groups, buildGroupActivityMap(mergedTodos));
         const selectedExistsAfterSort = !!(
           nextState.selectedGroupId && sortedGroups.some((group) => group.id === nextState.selectedGroupId)
         );
@@ -421,10 +636,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         ? stateRef.current.selectedGroupId
         : groups[0]?.id ?? null;
 
-    todosCacheRef.current = Object.fromEntries(
-      groups.map((group) => [group.id, snapshot.todos.filter((todo) => todo.group_id === group.id)])
-    );
-    const sortedGroups = sortGroupsByRecentActivity(groups, snapshot.todos);
+    todosCacheRef.current = buildTodosCacheByGroup(snapshot.todos);
+    const sortedGroups = sortGroupsByRecentActivity(groups, buildGroupActivityMap(snapshot.todos));
     const sortedSelectedGroupId =
       nextSelectedGroupId && sortedGroups.some((group) => group.id === nextSelectedGroupId)
         ? nextSelectedGroupId
@@ -539,7 +752,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const selectGroup = useCallback((id: string | null) => {
     const cached = id ? todosCacheRef.current[id] : [];
     setState((s) => {
-      const sortedGroups = sortGroupsByRecentActivity(s.groups, s.allTodos);
+      const sortedGroups = sortGroupsByRecentActivity(s.groups, buildGroupActivityMap(s.allTodos));
       const nextState = {
         ...s,
         groups: sortedGroups,
@@ -1040,24 +1253,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!state.selectedGroupId) return;
     todosCacheRef.current[state.selectedGroupId] = state.todos;
-    setState((s) => ({
-      ...s,
-      groups: sortGroupsByRecentActivity(
-        s.groups,
-        buildAllTodosSnapshot(
-          s.groups,
-          s.selectedGroupId,
-          s.todos,
-          todosCacheRef.current
-        )
-      ),
-      allTodos: buildAllTodosSnapshot(
+    setState((s) => {
+      const allTodos = buildAllTodosSnapshot(
         s.groups,
         s.selectedGroupId,
         s.todos,
         todosCacheRef.current
-      ),
-    }));
+      );
+      return {
+        ...s,
+        groups: sortGroupsByRecentActivity(s.groups, buildGroupActivityMap(allTodos)),
+        allTodos,
+      };
+    });
   }, [state.selectedGroupId, state.todos]);
 
   // Warm cache so switching groups feels instant after initial load.
@@ -1073,24 +1281,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
             const todos = await todosApi.list(group.id);
             if (!cancelled) {
               todosCacheRef.current[group.id] = todos;
-              setState((s) => ({
-                ...s,
-                groups: sortGroupsByRecentActivity(
-                  s.groups,
-                  buildAllTodosSnapshot(
-                    s.groups,
-                    s.selectedGroupId,
-                    s.todos,
-                    todosCacheRef.current
-                  )
-                ),
-                allTodos: buildAllTodosSnapshot(
+              setState((s) => {
+                const allTodos = buildAllTodosSnapshot(
                   s.groups,
                   s.selectedGroupId,
                   s.todos,
                   todosCacheRef.current
-                ),
-              }));
+                );
+                return {
+                  ...s,
+                  groups: sortGroupsByRecentActivity(s.groups, buildGroupActivityMap(allTodos)),
+                  allTodos,
+                };
+              });
             }
           } catch {
             // Ignore cache warm failures; regular refresh handles visible state.
@@ -1172,6 +1375,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
         refreshTodos,
         refreshConnections,
         ensureAllTodosLoaded,
+        upsertGroupLocal,
+        removeGroupLocal,
+        upsertTodoLocal,
+        setGroupTodosLocal,
+        removeTodoLocal,
+        upsertConnectionLocal,
+        removeConnectionsLocal,
         setSidebarOpen,
         stopReminderAlarm,
         updateSettings,

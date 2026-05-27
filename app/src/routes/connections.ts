@@ -1407,7 +1407,7 @@ export function createConnectionsRouter(dbOverride?: DbOverride) {
         });
 
         return c.json({
-          data: { message: "Connection deleted (minimum size not met)" },
+          data: null,
         });
       }
 

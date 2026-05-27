@@ -65,6 +65,13 @@ create table if not exists public.activity_logs (
   created_at timestamptz not null default timezone('utc', now())
 );
 
+create table if not exists public.graph_layouts (
+  group_id text primary key references public.groups(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  positions_json jsonb not null default '{}'::jsonb,
+  updated_at timestamptz not null default timezone('utc', now())
+);
+
 create index if not exists groups_user_position_idx on public.groups(user_id, position);
 create unique index if not exists groups_user_name_unique
 on public.groups(user_id, lower(name));
@@ -76,6 +83,7 @@ where deleted_at is null;
 create index if not exists connections_user_created_idx on public.connections(user_id, created_at);
 create index if not exists connection_items_connection_position_idx on public.connection_items(connection_id, position);
 create index if not exists activity_logs_user_created_idx on public.activity_logs(user_id, created_at desc);
+create index if not exists graph_layouts_user_updated_idx on public.graph_layouts(user_id, updated_at desc);
 
 create or replace function public.touch_updated_at()
 returns trigger
@@ -102,11 +110,17 @@ create trigger touch_connections_updated_at
 before update on public.connections
 for each row execute procedure public.touch_updated_at();
 
+drop trigger if exists touch_graph_layouts_updated_at on public.graph_layouts;
+create trigger touch_graph_layouts_updated_at
+before update on public.graph_layouts
+for each row execute procedure public.touch_updated_at();
+
 alter table public.groups enable row level security;
 alter table public.todos enable row level security;
 alter table public.connections enable row level security;
 alter table public.connection_items enable row level security;
 alter table public.activity_logs enable row level security;
+alter table public.graph_layouts enable row level security;
 
 drop policy if exists "groups_select_own" on public.groups;
 create policy "groups_select_own" on public.groups
@@ -202,3 +216,15 @@ for select using (auth.uid() = user_id);
 drop policy if exists "activity_logs_insert_own" on public.activity_logs;
 create policy "activity_logs_insert_own" on public.activity_logs
 for insert with check (auth.uid() = user_id);
+drop policy if exists "graph_layouts_select_own" on public.graph_layouts;
+create policy "graph_layouts_select_own" on public.graph_layouts
+for select using (auth.uid() = user_id);
+drop policy if exists "graph_layouts_insert_own" on public.graph_layouts;
+create policy "graph_layouts_insert_own" on public.graph_layouts
+for insert with check (auth.uid() = user_id);
+drop policy if exists "graph_layouts_update_own" on public.graph_layouts;
+create policy "graph_layouts_update_own" on public.graph_layouts
+for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
+drop policy if exists "graph_layouts_delete_own" on public.graph_layouts;
+create policy "graph_layouts_delete_own" on public.graph_layouts
+for delete using (auth.uid() = user_id);

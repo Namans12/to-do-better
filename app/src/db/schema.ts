@@ -58,3 +58,11 @@ export const activityLogs = sqliteTable("activity_logs", {
   payload_json: text("payload_json"),
   created_at: text("created_at").notNull(),
 });
+
+export const graphLayouts = sqliteTable("graph_layouts", {
+  group_id: text("group_id")
+    .primaryKey()
+    .references(() => groups.id),
+  positions_json: text("positions_json").notNull().default("{}"),
+  updated_at: text("updated_at").notNull(),
+});

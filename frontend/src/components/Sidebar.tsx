@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import toast from "react-hot-toast";
+import { measureAsync } from "../utils/perf";
 
 export default function Sidebar() {
   const {
@@ -31,8 +32,8 @@ export default function Sidebar() {
     setSidebarOpen,
     setCurrentView,
     currentView,
-    refreshGroups,
-    refreshConnections,
+    upsertGroupLocal,
+    removeGroupLocal,
   } = useApp();
   const { theme, toggle } = useTheme();
 
@@ -54,9 +55,9 @@ export default function Sidebar() {
     const name = newGroupName.trim();
     if (!name) return;
     try {
-      const created = await groupsApi.create(name);
+      const created = await measureAsync("createGroup", () => groupsApi.create(name));
+      upsertGroupLocal(created, { select: true });
       selectGroup(created.id);
-      await refreshGroups();
       closeMobileSidebarIfNeeded();
       setNewGroupName("");
       setShowNewGroup(false);
@@ -70,8 +71,8 @@ export default function Sidebar() {
     const name = editName.trim();
     if (!name) return;
     try {
-      await groupsApi.update(id, name);
-      await refreshGroups();
+      const updated = await groupsApi.update(id, name);
+      upsertGroupLocal(updated);
       setEditingId(null);
       toast.success("Renamed");
     } catch (e: unknown) {
@@ -82,7 +83,7 @@ export default function Sidebar() {
   const handleDeleteGroup = async (id: string) => {
     try {
       await groupsApi.delete(id);
-      await Promise.all([refreshGroups(), refreshConnections()]);
+      removeGroupLocal(id);
       toast.success("Group deleted");
       setMenuOpenId(null);
     } catch (e: unknown) {

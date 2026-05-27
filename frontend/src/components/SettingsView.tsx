@@ -29,6 +29,7 @@ import {
   getEventShortcutBinding,
   normalizeShortcutBinding,
 } from "../utils/shortcuts";
+import { PERF_UPDATED_EVENT, readPerfSummary } from "../utils/perf";
 
 const SHORTCUT_FIELDS: Array<{ action: ShortcutAction; label: string; description: string }> = [
   { action: "search", label: "Search", description: "Open Search and focus the search box." },
@@ -83,11 +84,19 @@ export default function SettingsView() {
   const [confirmPasscode, setConfirmPasscode] = useState("");
   const [verifyingPasscode, setVerifyingPasscode] = useState(false);
   const [deviceAuthBusy, setDeviceAuthBusy] = useState(false);
+  const [perfVersion, setPerfVersion] = useState(0);
 
   useEffect(() => {
     void ensureAllTodosLoaded();
     void loadAuxiliaryData();
   }, [ensureAllTodosLoaded]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handlePerfUpdated = () => setPerfVersion((value) => value + 1);
+    window.addEventListener(PERF_UPDATED_EVENT, handlePerfUpdated);
+    return () => window.removeEventListener(PERF_UPDATED_EVENT, handlePerfUpdated);
+  }, []);
 
   const loadAuxiliaryData = async () => {
     setLoadingBackups(true);
@@ -119,6 +128,8 @@ export default function SettingsView() {
       connections: connections.length,
     };
   }, [allTodos, connections.length, groups.length]);
+
+  const perfStats = useMemo(() => readPerfSummary(), [perfVersion]);
 
   const shortcutDuplicates = useMemo(() => {
     const duplicateMap = new Map<string, ShortcutAction[]>();
@@ -818,6 +829,34 @@ export default function SettingsView() {
                 <div className="mt-2 text-2xl font-semibold">{value}</div>
               </div>
             ))}
+          </div>
+          <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            {Object.entries({
+              createGroup: "Create group",
+              createTodo: "Create task",
+              graphConnect: "Graph connect",
+              graphDrag: "Graph drag",
+            }).map(([key, label]) => {
+              const metric = perfStats[key as keyof typeof perfStats];
+              return (
+                <div
+                  key={key}
+                  className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 px-4 py-3"
+                >
+                  <div className="text-[11px] uppercase tracking-[0.18em] text-slate-400 dark:text-slate-500">
+                    {label}
+                  </div>
+                  <div className="mt-2 text-sm font-semibold">
+                    {metric ? `${metric.lastMs.toFixed(1)} ms last` : "No samples"}
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    {metric
+                      ? `avg ${metric.avgMs.toFixed(1)} · max ${metric.maxMs.toFixed(1)} · n=${metric.count}`
+                      : "Use the app to collect timings."}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </Panel>
       )}

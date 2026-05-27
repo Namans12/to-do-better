@@ -1,6 +1,17 @@
 export type ConnectionKind = "sequence" | "dependency" | "branch" | "related";
 export type RecurrenceRule = "daily" | "weekly" | "monthly";
 export type GraphLayoutMode = "smart" | "horizontal" | "vertical" | "radial" | "planning";
+export interface GraphNodePosition {
+  x: number;
+  y: number;
+}
+
+export interface GraphLayout {
+  group_id: string;
+  positions: Record<string, GraphNodePosition>;
+  updated_at: string;
+}
+
 export type ShortcutAction =
   | "search"
   | "newTask"
@@ -128,6 +139,7 @@ export interface BackupSnapshot {
     connections: number;
     connection_items: number;
     activity_logs: number;
+    graph_layouts?: number;
   };
 }
 
@@ -147,6 +159,11 @@ export interface SyncPackage {
       position: number;
     }>;
     activity_logs: ActivityLog[];
+    graph_layouts?: Array<{
+      group_id: string;
+      positions_json: string;
+      updated_at: string;
+    }>;
   };
 }
 

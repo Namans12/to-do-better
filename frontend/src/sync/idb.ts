@@ -29,7 +29,8 @@ export interface PendingOperation {
     | "connection.cut"
     | "connection.reorderItems"
     | "connection.removeItem"
-    | "connection.delete";
+    | "connection.delete"
+    | "graphLayout.upsert";
   payload: Record<string, unknown>;
   createdAt: string;
 }

@@ -60,6 +60,12 @@ export function runMigrations(dbPath?: string): void {
       payload_json TEXT,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS graph_layouts (
+      group_id TEXT PRIMARY KEY REFERENCES groups(id),
+      positions_json TEXT NOT NULL DEFAULT '{}',
+      updated_at TEXT NOT NULL
+    );
   `);
 
   // Backward-compatible migration for existing databases.
@@ -94,6 +100,10 @@ export function runMigrations(dbPath?: string): void {
   const connectionItemColumns = sqlite.prepare("PRAGMA table_info(connection_items)").all() as { name: string }[];
   if (!connectionItemColumns.some((col) => col.name === "parent_todo_id")) {
     sqlite.exec("ALTER TABLE connection_items ADD COLUMN parent_todo_id TEXT");
+  }
+  const graphLayoutColumns = sqlite.prepare("PRAGMA table_info(graph_layouts)").all() as { name: string }[];
+  if (graphLayoutColumns.length > 0 && !graphLayoutColumns.some((col) => col.name === "updated_at")) {
+    sqlite.exec("ALTER TABLE graph_layouts ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''");
   }
 
   // Normalize legacy connection memberships so one todo can belong to only one connection.

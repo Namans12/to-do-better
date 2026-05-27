@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { getDb } from "../db/connection.js";
-import { activityLogs, connectionItems, connections, groups, todos } from "../db/schema.js";
+import { activityLogs, connectionItems, connections, graphLayouts, groups, todos } from "../db/schema.js";
 import { logActivity } from "../lib/activity.js";
 
 type DbOverride = ReturnType<typeof getDb>;
@@ -15,6 +15,7 @@ interface SyncPayload {
     connections: typeof connections.$inferSelect[];
     connection_items: typeof connectionItems.$inferSelect[];
     activity_logs: typeof activityLogs.$inferSelect[];
+    graph_layouts: typeof graphLayouts.$inferSelect[];
   };
 }
 
@@ -28,7 +29,8 @@ function parseSyncPayload(input: unknown): SyncPayload | null {
     !Array.isArray(snapshot.todos) ||
     !Array.isArray(snapshot.connections) ||
     !Array.isArray(snapshot.connection_items) ||
-    !Array.isArray(snapshot.activity_logs)
+    !Array.isArray(snapshot.activity_logs) ||
+    !Array.isArray(snapshot.graph_layouts ?? [])
   ) {
     return null;
   }
@@ -42,7 +44,10 @@ function parseSyncPayload(input: unknown): SyncPayload | null {
       typeof candidate.device_name === "string" && candidate.device_name.trim().length > 0
         ? candidate.device_name.trim()
         : null,
-    snapshot,
+    snapshot: {
+      ...snapshot,
+      graph_layouts: snapshot.graph_layouts ?? [],
+    },
   };
 }
 
@@ -66,6 +71,7 @@ export function createSyncRouter(dbOverride?: DbOverride) {
         connections: drizzleDb.select().from(connections).all(),
         connection_items: drizzleDb.select().from(connectionItems).all(),
         activity_logs: drizzleDb.select().from(activityLogs).all(),
+        graph_layouts: drizzleDb.select().from(graphLayouts).all(),
       },
     };
 
@@ -79,6 +85,7 @@ export function createSyncRouter(dbOverride?: DbOverride) {
         groups: payload.snapshot.groups.length,
         todos: payload.snapshot.todos.length,
         connections: payload.snapshot.connections.length,
+        graph_layouts: payload.snapshot.graph_layouts.length,
       },
     });
 
@@ -97,6 +104,7 @@ export function createSyncRouter(dbOverride?: DbOverride) {
       drizzleDb.delete(connectionItems).run();
       drizzleDb.delete(connections).run();
       drizzleDb.delete(activityLogs).run();
+      drizzleDb.delete(graphLayouts).run();
       drizzleDb.delete(todos).run();
       drizzleDb.delete(groups).run();
 
@@ -115,6 +123,9 @@ export function createSyncRouter(dbOverride?: DbOverride) {
       if (parsed.snapshot.activity_logs.length > 0) {
         drizzleDb.insert(activityLogs).values(parsed.snapshot.activity_logs).run();
       }
+      if (parsed.snapshot.graph_layouts.length > 0) {
+        drizzleDb.insert(graphLayouts).values(parsed.snapshot.graph_layouts).run();
+      }
     });
     transaction();
 
@@ -129,6 +140,7 @@ export function createSyncRouter(dbOverride?: DbOverride) {
         groups: parsed.snapshot.groups.length,
         todos: parsed.snapshot.todos.length,
         connections: parsed.snapshot.connections.length,
+        graph_layouts: parsed.snapshot.graph_layouts.length,
       },
     });
 
@@ -143,6 +155,7 @@ export function createSyncRouter(dbOverride?: DbOverride) {
           connections: parsed.snapshot.connections.length,
           connection_items: parsed.snapshot.connection_items.length,
           activity_logs: parsed.snapshot.activity_logs.length,
+          graph_layouts: parsed.snapshot.graph_layouts.length,
         },
       },
     });

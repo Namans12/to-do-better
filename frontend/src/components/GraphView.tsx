@@ -1,6 +1,6 @@
-import { useState, useEffect, useRef, useCallback, useMemo, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useState, useEffect, useRef, useCallback, useMemo, type PointerEvent as ReactPointerEvent } from "react";
 import { useApp } from "../context/useApp";
-import { todosApi, connectionsApi } from "../api/client";
+import { todosApi, connectionsApi, graphLayoutsApi } from "../api/client";
 import type { Connection, Todo, ConnectionKind, GraphLayoutMode } from "../types";
 import {
   GitBranch,
@@ -16,6 +16,7 @@ import GraphBoundaryOverlay from "./graph/GraphBoundaryOverlay";
 import GraphLegend from "./graph/GraphLegend";
 import GraphConnectionInspector from "./graph/GraphConnectionInspector";
 import GraphTodoInspector from "./graph/GraphTodoInspector";
+import { measureAsync, recordPerfMetric } from "../utils/perf";
 import {
   connectionKindMeta,
   getBranchChildren,
@@ -53,6 +54,62 @@ type GraphEdge = {
   fromId: string;
   toId: string;
 };
+type AdjacentTouchGeometry = {
+  from: { x: number; y: number };
+  to: { x: number; y: number };
+  cx: number;
+  cy: number;
+};
+type CurvedEdgeGeometry = {
+  path: string;
+  fromP: { x: number; y: number; side: PortSide };
+  toP: { x: number; y: number; side: PortSide };
+  isStraight: boolean;
+  partialGradId: string;
+  mid: { x: number; y: number };
+  tip: { x: number; y: number };
+  left: { x: number; y: number };
+  right: { x: number; y: number };
+};
+type EdgeRenderEntry = {
+  key: string;
+  edge: GraphEdge;
+  conn: Connection;
+  edgeMeta: {
+    label: string;
+    description: string;
+    graphStroke: string;
+    graphGlow: string;
+    dashArray?: string;
+  };
+  itemDone: boolean;
+  bothDone: boolean;
+  oneDone: boolean;
+  edgeSolid: string;
+  isCuttable: boolean;
+  adjacentTouch: AdjacentTouchGeometry | null;
+  adjacentPath: string | null;
+  curvedGeometry: CurvedEdgeGeometry | null;
+};
+type VisibleNodeEntry = {
+  todo: Todo;
+  pos: NodePosition;
+  nodeHeight: number;
+  isCompleted: boolean;
+  conns: number;
+  canConnect: boolean;
+  isNext: boolean;
+  hasDescription: boolean;
+  isExpanded: boolean;
+  hideTop: boolean;
+  hideLeft: boolean;
+  hideRight: boolean;
+  hideBottom: boolean;
+  badgeNumber: number;
+  nodeLayer: number;
+  badgeLeft: number;
+  badgeTop: number;
+};
 
 /* ─── Constants ────────────────────────────────────── */
 
@@ -81,6 +138,7 @@ const AUTO_LAYOUT_MARGIN = GRID * 2;
 const MIN_ZOOM = 0.4;
 const MAX_ZOOM = 2.0;
 const ZOOM_STEP = 0.1;
+const GRAPH_LAYOUT_SAVE_DEBOUNCE_MS = 250;
 const CUT_CURSOR =
   "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='%23f43f5e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='6' cy='6' r='3'/%3E%3Ccircle cx='6' cy='18' r='3'/%3E%3Cpath d='M20 4 8.12 15.88'/%3E%3Cpath d='M14.47 14.48 20 20'/%3E%3Cpath d='M8.12 8.12 12 12'/%3E%3C/svg%3E\") 6 6, crosshair";
 
@@ -490,8 +548,18 @@ function buildAutoLayout(
 /* ─── Component ────────────────────────────────────── */
 
 export default function GraphView() {
-  const { groups, todos: syncedTodos, connections, refreshConnections, refreshTodos, selectedGroupId, settings } =
-    useApp();
+  const {
+    groups,
+    todos: syncedTodos,
+    connections,
+    refreshConnections,
+    selectedGroupId,
+    settings,
+    upsertTodoLocal,
+    removeTodoLocal,
+    upsertConnectionLocal,
+    removeConnectionsLocal,
+  } = useApp();
   const [groupId, setGroupId] = useState<string | null>(selectedGroupId);
   const [todos, setTodos] = useState<Todo[]>([]);
   const [positions, setPositions] = useState<Record<string, NodePosition>>({});
@@ -522,7 +590,10 @@ export default function GraphView() {
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressTargetRef = useRef<string | null>(null);
   const dragStartPositionRef = useRef<NodePosition | null>(null);
+  const dragStartedAtRef = useRef<number | null>(null);
   const graphCreateLockRef = useRef<string | null>(null);
+  const graphLayoutSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fetchedGraphLayoutGroupRef = useRef<string | null>(null);
   const [zoomScale, setZoomScale] = useState(1);
   const previousNodeHeightsRef = useRef<Map<string, number> | null>(null);
   const previousConnectedAdjacentsRef = useRef<Map<string, AdjPair>>(new Map());
@@ -541,6 +612,8 @@ export default function GraphView() {
     });
     return [...map.values()];
   }, []);
+  const todoById = useMemo(() => new Map(todos.map((todo) => [todo.id, todo] as const)), [todos]);
+  const groupById = useMemo(() => new Map(groups.map((group) => [group.id, group] as const)), [groups]);
   const todoIdSet = useMemo(() => new Set(todos.map((todo) => todo.id)), [todos]);
   const nextAvailableTodoIds = useMemo(() => {
     const ids = new Set<string>();
@@ -607,14 +680,14 @@ export default function GraphView() {
     setExpandedDescriptionIds((prev) => {
       const next = new Set<string>();
       prev.forEach((id) => {
-        const todo = todos.find((item) => item.id === id);
+        const todo = todoById.get(id);
         if (todo?.description?.trim()) {
           next.add(id);
         }
       });
       return next.size === prev.size ? prev : next;
     });
-  }, [todos]);
+  }, [todoById]);
 
   /* ── Load todos ─────────────────────────────────── */
 
@@ -646,52 +719,135 @@ export default function GraphView() {
 
   /* ── Auto-layout ────────────────────────────────── */
 
+  const normalizeStoredPositions = useCallback(
+    (input: Record<string, NodePosition> | null | undefined) => {
+      const updated: Record<string, NodePosition> = {};
+      let dirty = false;
+
+      for (let index = 0; index < todos.length; index += 1) {
+        const todo = todos[index]!;
+        const nodeHeight = getNodeHeightForId(todo.id);
+        const current = input?.[todo.id];
+        if (!current) {
+          const cols = Math.max(3, Math.ceil(Math.sqrt(todos.length)));
+          updated[todo.id] = {
+            x: snapGrid(
+              60 + (index % cols) * (NODE_W + 40),
+              canvasSize.w - NODE_W - graphRightBoundary,
+              graphLeftTopBoundary
+            ),
+            y: snapGrid(
+              60 + Math.floor(index / cols) * (NODE_H + 60),
+              canvasSize.h - nodeHeight - graphBottomBoundary,
+              graphLeftTopBoundary
+            ),
+          };
+          dirty = true;
+          continue;
+        }
+
+        const clampedX = snapGrid(
+          current.x,
+          canvasSize.w - NODE_W - graphRightBoundary,
+          graphLeftTopBoundary
+        );
+        const clampedY = snapGrid(
+          current.y,
+          canvasSize.h - nodeHeight - graphBottomBoundary,
+          graphLeftTopBoundary
+        );
+        if (clampedX !== current.x || clampedY !== current.y) {
+          dirty = true;
+        }
+        updated[todo.id] = { x: clampedX, y: clampedY };
+      }
+
+      return { positions: updated, dirty };
+    },
+    [
+      canvasSize.h,
+      canvasSize.w,
+      getNodeHeightForId,
+      graphBottomBoundary,
+      graphLeftTopBoundary,
+      graphRightBoundary,
+      todos,
+    ]
+  );
+
+  const savePositions = useCallback(
+    (pos: Record<string, NodePosition>, options?: { flush?: boolean }) => {
+      if (!groupId) return;
+      const key = `graph-positions-${groupId}`;
+      localStorage.setItem(key, JSON.stringify(pos));
+
+      if (graphLayoutSaveTimerRef.current) {
+        clearTimeout(graphLayoutSaveTimerRef.current);
+        graphLayoutSaveTimerRef.current = null;
+      }
+
+      const persistRemote = () => {
+        void graphLayoutsApi.upsert(groupId, pos).catch(() => undefined);
+      };
+
+      if (options?.flush) {
+        persistRemote();
+        return;
+      }
+
+      graphLayoutSaveTimerRef.current = setTimeout(() => {
+        graphLayoutSaveTimerRef.current = null;
+        persistRemote();
+      }, GRAPH_LAYOUT_SAVE_DEBOUNCE_MS);
+    },
+    [groupId]
+  );
+
   useEffect(() => {
-    if (todos.length === 0) return;
+    return () => {
+      if (graphLayoutSaveTimerRef.current) {
+        clearTimeout(graphLayoutSaveTimerRef.current);
+        graphLayoutSaveTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!groupId) return;
+    if (fetchedGraphLayoutGroupRef.current === groupId) return;
+    fetchedGraphLayoutGroupRef.current = groupId;
+    let cancelled = false;
+    void graphLayoutsApi
+      .get(groupId)
+      .then((layout) => {
+        if (cancelled || !layout) return;
+        const key = `graph-positions-${groupId}`;
+        localStorage.setItem(key, JSON.stringify(layout.positions));
+        if (todos.length === 0) return;
+        const normalized = normalizeStoredPositions(layout.positions);
+        setPositions(normalized.positions);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [groupId, normalizeStoredPositions]);
+
+  useEffect(() => {
+    if (todos.length === 0) {
+      setPositions({});
+      return;
+    }
     const key = `graph-positions-${groupId}`;
     const stored = localStorage.getItem(key);
     if (stored) {
       try {
-        const parsed = JSON.parse(stored);
-        const updated = { ...parsed };
-        let dirty = false;
-        todos.forEach((t, i) => {
-          const nodeHeight = getNodeHeightForId(t.id);
-          if (!updated[t.id]) {
-            const cols = Math.max(3, Math.ceil(Math.sqrt(todos.length)));
-            updated[t.id] = {
-              x: snapGrid(
-                60 + (i % cols) * (NODE_W + 40),
-                canvasSize.w - NODE_W - graphRightBoundary,
-                graphLeftTopBoundary
-              ),
-              y: snapGrid(
-                60 + Math.floor(i / cols) * (NODE_H + 60),
-                canvasSize.h - nodeHeight - graphBottomBoundary,
-                graphLeftTopBoundary
-              ),
-            };
-            dirty = true;
-          } else {
-            const current = updated[t.id] as NodePosition;
-            const clampedX = snapGrid(
-              current.x,
-              canvasSize.w - NODE_W - graphRightBoundary,
-              graphLeftTopBoundary
-            );
-            const clampedY = snapGrid(
-              current.y,
-              canvasSize.h - nodeHeight - graphBottomBoundary,
-              graphLeftTopBoundary
-            );
-            if (clampedX !== current.x || clampedY !== current.y) {
-              updated[t.id] = { x: clampedX, y: clampedY };
-              dirty = true;
-            }
-          }
-        });
-        setPositions(updated);
-        if (dirty) localStorage.setItem(key, JSON.stringify(updated));
+        const parsed = JSON.parse(stored) as Record<string, NodePosition>;
+        const normalized = normalizeStoredPositions(parsed);
+        setPositions(normalized.positions);
+        if (normalized.dirty) {
+          savePositions(normalized.positions);
+        }
         return;
       } catch {
         /* fall through */
@@ -699,8 +855,9 @@ export default function GraphView() {
     }
     const fresh = buildAutoLayout(todos, connections, canvasSize, layoutMode);
     setPositions(fresh);
-    localStorage.setItem(key, JSON.stringify(fresh));
+    savePositions(fresh);
   }, [
+    normalizeStoredPositions,
     todos,
     groupId,
     canvasSize.w,
@@ -711,21 +868,14 @@ export default function GraphView() {
     graphRightBoundary,
     graphBottomBoundary,
     graphLeftTopBoundary,
+    savePositions,
   ]);
-
-  const savePositions = useCallback(
-    (pos: Record<string, NodePosition>) => {
-      if (groupId) localStorage.setItem(`graph-positions-${groupId}`, JSON.stringify(pos));
-    },
-    [groupId]
-  );
 
   /* ── Group connections ──────────────────────────── */
 
   const groupConnections = useMemo(() => {
-    const ids = new Set(todos.map((t) => t.id));
     return connections
-      .filter((c) => c.items.some((i) => ids.has(i.todo_id)))
+      .filter((c) => c.items.some((i) => todoIdSet.has(i.todo_id)))
       .map((connection) => {
         const sortedItems = connection.items
           .slice()
@@ -739,10 +889,22 @@ export default function GraphView() {
           items: sortedItems,
         };
       });
-  }, [connections, todos]);
-  const selectedConnection =
-    groupConnections.find((conn) => conn.id === selectedConnectionId) ?? null;
-  const selectedTodo = todos.find((todo) => todo.id === selectedTodoId) ?? null;
+  }, [connections, todoIdSet]);
+  const groupConnectionById = useMemo(
+    () => new Map(groupConnections.map((connection) => [connection.id, connection] as const)),
+    [groupConnections]
+  );
+  const groupConnectionByTodoId = useMemo(() => {
+    const map = new Map<string, Connection>();
+    for (const connection of groupConnections) {
+      for (const item of connection.items) {
+        map.set(item.todo_id, connection);
+      }
+    }
+    return map;
+  }, [groupConnections]);
+  const selectedConnection = selectedConnectionId ? groupConnectionById.get(selectedConnectionId) ?? null : null;
+  const selectedTodo = selectedTodoId ? todoById.get(selectedTodoId) ?? null : null;
 
   useEffect(() => {
     if (!selectedConnection) {
@@ -779,6 +941,27 @@ export default function GraphView() {
         }))
     );
   }, [groupConnections, positions]);
+  const edgeItemsByKey = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        connection: Connection;
+        fromItem: Connection["items"][number];
+        toItem: Connection["items"][number];
+      }
+    >();
+    for (const edge of groupEdges) {
+      const fromItem = edge.conn.items.find((candidate) => candidate.todo_id === edge.fromId);
+      const toItem = edge.conn.items.find((candidate) => candidate.todo_id === edge.toId);
+      if (!fromItem || !toItem) continue;
+      map.set(edge.key, {
+        connection: edge.conn,
+        fromItem,
+        toItem,
+      });
+    }
+    return map;
+  }, [groupEdges]);
 
   const connectedAdjacents = useMemo(() => {
     const pairs = new Map<string, AdjPair>();
@@ -1078,42 +1261,45 @@ export default function GraphView() {
         }),
     [getNodeHeightForId, todos, positions]
   );
+  const nodeRectById = useMemo(
+    () => new Map(nodeRects.map((rect) => [rect.id, rect] as const)),
+    [nodeRects]
+  );
 
   const todoIds = useMemo(() => todos.map((t) => t.id), [todos]);
-
-  const overlapArea = (
-    idA: string,
-    idB: string,
-    a: NodePosition | undefined,
-    b: NodePosition | undefined
-  ) => {
-    if (!a || !b) return 0;
-    const heightA = getNodeHeightForId(idA);
-    const heightB = getNodeHeightForId(idB);
-    const left = Math.max(a.x, b.x);
-    const right = Math.min(a.x + NODE_W, b.x + NODE_W);
-    const top = Math.max(a.y, b.y);
-    const bottom = Math.min(a.y + heightA, b.y + heightB);
-    const w = right - left;
-    const h = bottom - top;
-    if (w <= OVERLAP_EPS || h <= OVERLAP_EPS) return 0;
-    return w * h;
-  };
 
   const movingOverlapArea = useCallback(
     (pos: Record<string, NodePosition>, movingIds: Set<string>) => {
       let total = 0;
       for (const id of movingIds) {
+        const baseRect = nodeRectById.get(id);
+        if (!baseRect) continue;
         const a = pos[id];
         if (!a) continue;
+        const rectHeight = baseRect.bottom - baseRect.top;
+        const aRect = {
+          left: a.x - 8,
+          top: a.y - 8,
+          right: a.x + NODE_W + 8,
+          bottom: a.y - 8 + rectHeight,
+        };
         for (const otherId of todoIds) {
           if (id === otherId || movingIds.has(otherId)) continue;
-          total += overlapArea(id, otherId, a, pos[otherId]);
+          const otherRect = nodeRectById.get(otherId);
+          if (!otherRect) continue;
+          const left = Math.max(aRect.left, otherRect.left);
+          const right = Math.min(aRect.right, otherRect.right);
+          const top = Math.max(aRect.top, otherRect.top);
+          const bottom = Math.min(aRect.bottom, otherRect.bottom);
+          const w = right - left;
+          const h = bottom - top;
+          if (w <= OVERLAP_EPS || h <= OVERLAP_EPS) continue;
+          total += w * h;
         }
       }
       return total;
     },
-    [getNodeHeightForId, todoIds]
+    [nodeRectById, todoIds]
   );
 
   /* ── Port helpers ───────────────────────────────── */
@@ -1593,7 +1779,7 @@ export default function GraphView() {
     longPressTargetRef.current = null;
   }, []);
 
-  const onNodeDown = (e: ReactPointerEvent, id: string) => {
+  const onNodeDown = useCallback((e: ReactPointerEvent, id: string) => {
     e.preventDefault();
     e.stopPropagation();
     if ("pointerId" in e) {
@@ -1607,12 +1793,13 @@ export default function GraphView() {
     const scrollTop = canvasRef.current?.scrollTop ?? 0;
     const contentX = (e.clientX - (rect?.left ?? 0) + scrollLeft) / zoomScale;
     const contentY = (e.clientY - (rect?.top ?? 0) + scrollTop) / zoomScale;
+    dragStartedAtRef.current = performance.now();
     setDraggingNode(id);
     setDragOffset({
       x: contentX - p.x,
       y: contentY - p.y,
     });
-  };
+  }, [positions, zoomScale]);
 
   const onNodeCardPointerDown = useCallback(
     (e: ReactPointerEvent<HTMLDivElement>, id: string) => {
@@ -1632,7 +1819,7 @@ export default function GraphView() {
 
   /* ── Drag: connect ──────────────────────────────── */
 
-  const onPortDown = (
+  const onPortDown = useCallback((
     e: ReactPointerEvent,
     todoId: string,
     side: "left" | "right" | "top" | "bottom"
@@ -1647,7 +1834,7 @@ export default function GraphView() {
       currentX: e.clientX,
       currentY: e.clientY,
     });
-  };
+  }, []);
 
   const getDragBounds = useCallback((todoId: string) => {
     const nodeHeight = getNodeHeightForId(todoId);
@@ -1833,9 +2020,13 @@ export default function GraphView() {
       }
 
       // Save positions as-is (no snapping)
-      savePositions(positions);
+      savePositions(positions, { flush: true });
       setNearBoundary({ right: false, bottom: false });
       setDraggingNode(null);
+      if (didNodeMove && dragStartedAtRef.current != null) {
+        recordPerfMetric("graphDrag", performance.now() - dragStartedAtRef.current);
+      }
+      dragStartedAtRef.current = null;
       dragStartPositionRef.current = null;
 
       if (didNodeMove) {
@@ -1941,47 +2132,52 @@ export default function GraphView() {
 
   const createConnection = async (fromId: string, toId: string) => {
     try {
-      const byTodo = (todoId: string) =>
-        groupConnections.filter((c) =>
-          c.items.some((item) => item.todo_id === todoId)
-        );
-
-      const fromConns = byTodo(fromId);
-      const toConns = byTodo(toId);
-      const shared = fromConns.find((fc) => toConns.some((tc) => tc.id === fc.id));
+      const fromConn = groupConnectionByTodoId.get(fromId) ?? null;
+      const toConn = groupConnectionByTodoId.get(toId) ?? null;
+      const shared = fromConn && toConn && fromConn.id === toConn.id ? fromConn : null;
 
       if (shared) {
         toast("Already connected in the same chain");
         return;
       }
 
-      const fromConn = fromConns[0];
-      const toConn = toConns[0];
-
       if (fromConn && !toConn) {
-        await connectionsApi.addItem(fromConn.id, toId, fromConn.kind === "branch" ? fromId : undefined);
-        queueGraphRefresh({ connections: true });
+        const updated = await measureAsync("graphConnect", () =>
+          connectionsApi.addItem(
+            fromConn.id,
+            toId,
+            fromConn.kind === "branch" ? fromId : undefined
+          )
+        );
+        upsertConnectionLocal(updated);
         toast.success("Connected!");
         return;
       }
 
       if (!fromConn && toConn) {
-        await connectionsApi.addItem(toConn.id, fromId, toConn.kind === "branch" ? toId : undefined);
-        queueGraphRefresh({ connections: true });
+        const updated = await measureAsync("graphConnect", () =>
+          connectionsApi.addItem(
+            toConn.id,
+            fromId,
+            toConn.kind === "branch" ? toId : undefined
+          )
+        );
+        upsertConnectionLocal(updated);
         toast.success("Connected!");
         return;
       }
 
       if (!fromConn && !toConn) {
-        await connectionsApi.create([fromId, toId]);
-        queueGraphRefresh({ connections: true });
+        const created = await measureAsync("graphConnect", () => connectionsApi.create([fromId, toId]));
+        upsertConnectionLocal(created);
         toast.success("Connected!");
         return;
       }
 
       if (fromConn && toConn && fromConn.id !== toConn.id) {
-        await connectionsApi.merge(fromId, toId);
-        queueGraphRefresh({ connections: true });
+        const merged = await measureAsync("graphConnect", () => connectionsApi.merge(fromId, toId));
+        removeConnectionsLocal([fromConn.id, toConn.id].filter((id) => id !== merged.id));
+        upsertConnectionLocal(merged);
         toast.success("Connections merged");
         return;
       }
@@ -1994,7 +2190,7 @@ export default function GraphView() {
     }
   };
 
-  const cutEdge = async (connectionId: string, fromId: string, toId: string) => {
+  const cutEdge = useCallback(async (connectionId: string, fromId: string, toId: string) => {
     try {
       const connection = groupConnections.find((item) => item.id === connectionId) ?? null;
       if (!connection) {
@@ -2008,67 +2204,59 @@ export default function GraphView() {
           throw new Error("Select a direct parent-child branch edge.");
         }
 
-        await connectionsApi.removeItem(connectionId, branchTodoId);
+        const updated = await connectionsApi.removeItem(connectionId, branchTodoId);
+        removeConnectionsLocal([connectionId]);
+        if (updated) {
+          upsertConnectionLocal(updated);
+        }
       } else {
-        await connectionsApi.cut(connectionId, fromId, toId);
+        const result = await connectionsApi.cut(connectionId, fromId, toId);
+        removeConnectionsLocal([connectionId]);
+        if (result.left) upsertConnectionLocal(result.left);
+        if (result.right) upsertConnectionLocal(result.right);
       }
 
       if (selectedConnectionId === connectionId) {
         setSelectedConnectionId(null);
         setSelectedConnectionEdge(null);
       }
-      queueGraphRefresh({ connections: true });
       toast.success(connection.kind === "branch" ? "Branch edge removed" : "Connection cut");
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : "Failed to cut connection");
     }
-  };
-
-  const queueGraphRefresh = useCallback(
-    ({ todos: shouldRefreshTodos = false, connections: shouldRefreshConnections = false }) => {
-      if (shouldRefreshTodos) {
-        void refreshTodos().catch(() => undefined);
-      }
-      if (shouldRefreshConnections) {
-        void refreshConnections().catch(() => undefined);
-      }
-    },
-    [refreshConnections, refreshTodos]
-  );
+  }, [groupConnections, removeConnectionsLocal, selectedConnectionId, upsertConnectionLocal]);
 
   /* ── Toggle todo ────────────────────────────────── */
 
-  const handleToggle = async (todoId: string) => {
+  const handleToggle = useCallback(async (todoId: string) => {
     try {
       const updated = await todosApi.toggleComplete(todoId);
       setTodos((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
-      queueGraphRefresh({ todos: true, connections: true });
+      upsertTodoLocal(updated);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to toggle");
     }
-  };
+  }, [upsertTodoLocal]);
 
   const applyLayout = useCallback(
     (mode: GraphLayoutMode) => {
       const nextPositions = buildAutoLayout(todos, connections, canvasSize, mode);
       setLayoutMode(mode);
       setPositions(nextPositions);
-      if (groupId) {
-        localStorage.setItem(`graph-positions-${groupId}`, JSON.stringify(nextPositions));
-      }
+      savePositions(nextPositions, { flush: true });
       toast.success(`${layoutLabelMap[mode]} layout applied`);
     },
-    [todos, connections, canvasSize, groupId]
+    [canvasSize, connections, savePositions, todos]
   );
 
   const handleSaveSelectedConnection = async () => {
     if (!selectedConnection) return;
     try {
-      await connectionsApi.update(selectedConnection.id, {
+      const updated = await connectionsApi.update(selectedConnection.id, {
         name: draftConnectionName.trim() || null,
         kind: draftConnectionKind,
       });
-      queueGraphRefresh({ connections: true });
+      upsertConnectionLocal(updated);
       toast.success("Connection updated");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to update connection");
@@ -2119,16 +2307,22 @@ export default function GraphView() {
         if (!branchTodoId) {
           throw new Error("Select a direct parent-child branch edge.");
         }
-        await connectionsApi.removeItem(selectedConnection.id, branchTodoId);
+        const updated = await connectionsApi.removeItem(selectedConnection.id, branchTodoId);
+        removeConnectionsLocal([selectedConnection.id]);
+        if (updated) {
+          upsertConnectionLocal(updated);
+        }
       } else if (isAdjacent) {
-        await connectionsApi.cut(selectedConnection.id, fromId, toId);
+        const result = await connectionsApi.cut(selectedConnection.id, fromId, toId);
+        removeConnectionsLocal([selectedConnection.id]);
+        if (result.left) upsertConnectionLocal(result.left);
+        if (result.right) upsertConnectionLocal(result.right);
       } else {
         throw new Error("This edge cannot be removed directly. Try cut mode on an adjacent edge.");
       }
 
       setSelectedConnectionId(null);
       setSelectedConnectionEdge(null);
-      queueGraphRefresh({ connections: true });
       toast.success("Selected edge deleted");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to delete connection");
@@ -2145,7 +2339,7 @@ export default function GraphView() {
       await Promise.all(connectionIds.map((connectionId) => connectionsApi.delete(connectionId)));
       setSelectedConnectionId(null);
       setSelectedConnectionEdge(null);
-      queueGraphRefresh({ connections: true });
+      removeConnectionsLocal(connectionIds);
       toast.success("Connected group deleted");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to delete connected group");
@@ -2176,16 +2370,18 @@ export default function GraphView() {
           return;
         }
         graphCreateLockRef.current = signature;
-        const created = await todosApi.create(groupId, title, draftTodoDescription.trim() || undefined, {
-          high_priority: draftTodoHighPriority,
-          recurrence_rule: draftTodoRecurrenceRule || null,
-        });
+        const created = await measureAsync("createTodo", () =>
+          todosApi.create(groupId, title, draftTodoDescription.trim() || undefined, {
+            high_priority: draftTodoHighPriority,
+            recurrence_rule: draftTodoRecurrenceRule || null,
+          })
+        );
         lastGraphCreateRef.current = { signature, timestamp: Date.now() };
         setTodos((prev) => dedupeGraphTodos([...prev, created]));
+        upsertTodoLocal(created);
         setIsCreatingTodo(false);
         setSelectedTodoId(null);
         setSelectedConnectionId(null);
-        queueGraphRefresh({ todos: true });
         const createdNodeHeight = getTodoNodeHeight(created);
         const nextPos = {
           x: snapGrid(
@@ -2201,7 +2397,7 @@ export default function GraphView() {
         };
         setPositions((prev) => {
           const next = { ...prev, [created.id]: nextPos };
-          savePositions(next);
+          savePositions(next, { flush: true });
           return next;
         });
         toast.success("Task added to GraphPlan");
@@ -2223,9 +2419,9 @@ export default function GraphView() {
         recurrence_rule: draftTodoRecurrenceRule || null,
       });
       setTodos((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+      upsertTodoLocal(updated);
       setIsCreatingTodo(false);
       setSelectedTodoId(null);
-      queueGraphRefresh({ todos: true });
       toast.success("Task updated");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to update task");
@@ -2241,7 +2437,7 @@ export default function GraphView() {
       setIsCreatingTodo(false);
       setSelectedTodoId(null);
       setTodos((prev) => prev.filter((item) => item.id !== selectedTodo.id));
-      queueGraphRefresh({ todos: true, connections: true });
+      removeTodoLocal(selectedTodo.id);
       toast.success("Task moved to trash");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to delete task");
@@ -2296,7 +2492,7 @@ export default function GraphView() {
 
   /* ── Derived ────────────────────────────────────── */
 
-  const currentGroup = groups.find((g) => g.id === groupId);
+  const currentGroup = groupId ? groupById.get(groupId) ?? null : null;
 
   const { connectionCount, connectionOrder, completionOrder } = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -2413,10 +2609,211 @@ export default function GraphView() {
     return offsets;
   }, [groupEdges, edgePortMap]);
 
+  const adjacentTouchByEdgeKey = useMemo(() => {
+    const map = new Map<string, AdjacentTouchGeometry>();
+    for (const edge of groupEdges) {
+      const adjKey = canonicalPairKey(edge.fromId, edge.toId);
+      if (!connectedAdjacents.has(adjKey)) continue;
+      const touch = getClosestOppositePortsAt(
+        positions,
+        edge.fromId,
+        edge.toId,
+        Number.POSITIVE_INFINITY,
+        getNodeHeightForId
+      );
+      if (!touch) continue;
+      map.set(edge.key, {
+        from: touch.from,
+        to: touch.to,
+        cx: (touch.from.x + touch.to.x) / 2,
+        cy: (touch.from.y + touch.to.y) / 2,
+      });
+    }
+    return map;
+  }, [connectedAdjacents, getNodeHeightForId, groupEdges, positions]);
+
+  const curvedEdgeGeometryByKey = useMemo(() => {
+    const map = new Map<string, CurvedEdgeGeometry>();
+    for (const edge of groupEdges) {
+      if (adjacentTouchByEdgeKey.has(edge.key)) continue;
+      const ports = edgePortMap.get(edge.key);
+      if (!ports) continue;
+      const offset =
+        (connectionEdgeOffsets.get(edge.key) ?? 0) +
+        (noOverlapOffsets.get(edge.key) ?? 0);
+      const fromP = ports.from;
+      const toP = ports.to;
+      const pathData = curvePath(fromP, toP, offset);
+      const path = pathData.d;
+      const isStraight =
+        Math.abs(fromP.x - toP.x) < 1 || Math.abs(fromP.y - toP.y) < 1;
+      const t = 0.5;
+      const mt = 1 - t;
+      const p0 = pathData.start;
+      const p1 = pathData.c1;
+      const p2 = pathData.c2;
+      const p3 = pathData.end;
+      const mid = {
+        x:
+          mt * mt * mt * p0.x +
+          3 * mt * mt * t * p1!.x +
+          3 * mt * t * t * p2!.x +
+          t * t * t * p3.x,
+        y:
+          mt * mt * mt * p0.y +
+          3 * mt * mt * t * p1!.y +
+          3 * mt * t * t * p2!.y +
+          t * t * t * p3.y,
+      };
+      const forward = { x: p3.x - p0.x, y: p3.y - p0.y };
+      const tangent = {
+        x:
+          3 * mt * mt * (p1!.x - p0.x) +
+          6 * mt * t * (p2!.x - p1!.x) +
+          3 * t * t * (p3.x - p2!.x),
+        y:
+          3 * mt * mt * (p1!.y - p0.y) +
+          6 * mt * t * (p2!.y - p1!.y) +
+          3 * t * t * (p3.y - p2!.y),
+      };
+      const tangentLen = Math.hypot(tangent.x, tangent.y) || 1;
+      let dir = { x: tangent.x / tangentLen, y: tangent.y / tangentLen };
+      const dot = dir.x * forward.x + dir.y * forward.y;
+      if (dot < 0) dir = { x: -dir.x, y: -dir.y };
+      const arrowLen = 12;
+      const arrowW = 8;
+      const tip = {
+        x: mid.x + dir.x * (arrowLen / 2),
+        y: mid.y + dir.y * (arrowLen / 2),
+      };
+      const base = {
+        x: mid.x - dir.x * (arrowLen / 2),
+        y: mid.y - dir.y * (arrowLen / 2),
+      };
+      const perp = { x: -dir.y, y: dir.x };
+      const left = {
+        x: base.x + perp.x * (arrowW / 2),
+        y: base.y + perp.y * (arrowW / 2),
+      };
+      const right = {
+        x: base.x - perp.x * (arrowW / 2),
+        y: base.y - perp.y * (arrowW / 2),
+      };
+      map.set(edge.key, {
+        path,
+        fromP,
+        toP,
+        isStraight,
+        partialGradId: `edge-partial-${edge.conn.id}-${edge.fromId}-${edge.toId}`,
+        mid,
+        tip,
+        left,
+        right,
+      });
+    }
+    return map;
+  }, [adjacentTouchByEdgeKey, connectionEdgeOffsets, edgePortMap, groupEdges, noOverlapOffsets]);
+
+  const edgeRenderEntries = useMemo(() => {
+    const entries: EdgeRenderEntry[] = [];
+    for (const edge of groupEdges) {
+      const edgeItems = edgeItemsByKey.get(edge.key);
+      if (!edgeItems) continue;
+
+      const conn = edgeItems.connection;
+      const itemDone = edgeItems.fromItem.is_completed === 1;
+      const nextDone = edgeItems.toItem.is_completed === 1;
+      const bothDone = itemDone && nextDone;
+      const oneDone = itemDone !== nextDone;
+      const edgeMeta = connectionKindMeta[conn.kind];
+      const edgeSolid = bothDone ? "rgb(16,185,129)" : edgeMeta.graphStroke;
+      const adjacentTouch = adjacentTouchByEdgeKey.get(edge.key) ?? null;
+
+      entries.push({
+        key: edge.key,
+        edge,
+        conn,
+        edgeMeta,
+        itemDone,
+        bothDone,
+        oneDone,
+        edgeSolid,
+        isCuttable: conn.items.length >= 2,
+        adjacentTouch,
+        adjacentPath: adjacentTouch
+          ? `M ${adjacentTouch.from.x} ${adjacentTouch.from.y} L ${adjacentTouch.to.x} ${adjacentTouch.to.y}`
+          : null,
+        curvedGeometry: adjacentTouch ? null : curvedEdgeGeometryByKey.get(edge.key) ?? null,
+      });
+    }
+    return entries.filter((entry) => entry.adjacentTouch || entry.curvedGeometry);
+  }, [adjacentTouchByEdgeKey, curvedEdgeGeometryByKey, edgeItemsByKey, groupEdges]);
+
   const canvasOffset = () => {
     const rect = canvasRef.current?.getBoundingClientRect();
     return { left: rect?.left ?? 0, top: rect?.top ?? 0 };
   };
+
+  const visibleNodeEntries = useMemo(() => {
+    return todos
+      .map((todo) => {
+        const pos = positions[todo.id];
+        if (!pos) return null;
+        const nodeHeight = getNodeHeightForId(todo.id);
+        const isCompleted = todo.is_completed === 1;
+        const conns = connectionCount[todo.id] ?? 0;
+        const isNext = nextAvailableTodoIds.has(todo.id);
+        const hasDescription = Boolean(todo.description?.trim());
+        const isExpanded = hasDescription && expandedDescriptionIds.has(todo.id);
+        const hideTop = sharedAdjacentPorts.hidden.has(`${todo.id}:top`);
+        const hideLeft = sharedAdjacentPorts.hidden.has(`${todo.id}:left`);
+        const hideRight = sharedAdjacentPorts.hidden.has(`${todo.id}:right`);
+        const hideBottom = sharedAdjacentPorts.hidden.has(`${todo.id}:bottom`);
+        const badgeNumber = isCompleted
+          ? completionOrder[todo.id] ?? connectionOrder[todo.id] ?? 1
+          : connectionOrder[todo.id] ?? 1;
+        const nodeLayer = draggingNode === todo.id
+          ? 80
+          : isExpanded
+          ? 70
+          : hideRight || hideBottom
+          ? 40
+          : hideLeft || hideTop
+          ? 20
+          : 10;
+        return {
+          todo,
+          pos,
+          nodeHeight,
+          isCompleted,
+          conns,
+          canConnect: !isCompleted,
+          isNext,
+          hasDescription,
+          isExpanded,
+          hideTop,
+          hideLeft,
+          hideRight,
+          hideBottom,
+          badgeNumber,
+          nodeLayer,
+          badgeLeft: pos.x + NODE_W - 20 - (hideRight ? -3 : -10),
+          badgeTop: pos.y - 10,
+        };
+      })
+      .filter(Boolean) as VisibleNodeEntry[];
+  }, [
+    completionOrder,
+    connectionCount,
+    connectionOrder,
+    draggingNode,
+    expandedDescriptionIds,
+    getNodeHeightForId,
+    nextAvailableTodoIds,
+    positions,
+    sharedAdjacentPorts.hidden,
+    todos,
+  ]);
 
   /* ── Render ─────────────────────────────────────── */
 
@@ -2586,436 +2983,22 @@ export default function GraphView() {
           >
           {/* ── SVG layer ──────────────────────────── */}
           {/* Edge SVG layer — behind nodes (zIndex 1) */}
-          <svg
-            className="absolute inset-0"
-            width={canvasSize.w}
-            height={canvasSize.h}
-            style={{
-              zIndex: 1,
-              pointerEvents: "none",
-            }}
-          >
-            <defs>
-              <linearGradient id="line-grad" x1="0" y1="0" x2="1" y2="0">
-                <stop offset="0%" stopColor="rgb(99,102,241)" stopOpacity="1" />
-                <stop offset="100%" stopColor="rgb(139,92,246)" stopOpacity="1" />
-              </linearGradient>
-              <linearGradient id="line-done" x1="0" y1="0" x2="1" y2="0">
-                <stop offset="0%" stopColor="rgb(16,185,129)" stopOpacity="1" />
-                <stop offset="100%" stopColor="rgb(20,184,166)" stopOpacity="1" />
-              </linearGradient>
-              <mask id="edge-under-node-mask" maskUnits="userSpaceOnUse">
-                <rect x="0" y="0" width={canvasSize.w} height={canvasSize.h} fill="white" />
-                {todos.map((todo) => {
-                  const pos = positions[todo.id];
-                  if (!pos) return null;
-                  const nodeHeight = getNodeHeightForId(todo.id);
-                  return (
-                    <rect
-                      key={`edge-mask-${todo.id}`}
-                      x={pos.x + 3}
-                      y={pos.y + 3}
-                      width={Math.max(0, NODE_W - 6)}
-                      height={Math.max(0, nodeHeight - 6)}
-                      rx={10}
-                      ry={10}
-                      fill="white"
-                      fillOpacity={0.68}
-                    />
-                  );
-                })}
-              </mask>
-            </defs>
-
-            {/* Only edge paths here (shadow + main line) */}
-            {groupEdges.map((edge) => {
-                const conn = edge.conn;
-                const item = conn.items.find((candidate) => candidate.todo_id === edge.fromId);
-                const next = conn.items.find((candidate) => candidate.todo_id === edge.toId);
-                if (!item || !next) return null;
-                const edgeKey = edge.key;
-                const adjKey = canonicalPairKey(edge.fromId, edge.toId);
-                if (connectedAdjacents.has(adjKey)) {
-                  const touch = getClosestOppositePortsAt(
-                    positions,
-                    edge.fromId,
-                    edge.toId,
-                    Number.POSITIVE_INFINITY,
-                    getNodeHeightForId
-                  );
-                  if (!touch) return null;
-
-                  const itemDone = item.is_completed === 1;
-                  const nextDone = next.is_completed === 1;
-                  const bothDone = itemDone && nextDone;
-                  const edgeMeta = connectionKindMeta[conn.kind];
-                  const edgeSolid = bothDone ? "rgb(16,185,129)" : edgeMeta.graphStroke;
-                  const path = `M ${touch.from.x} ${touch.from.y} L ${touch.to.x} ${touch.to.y}`;
-
-                  return (
-                    <g key={`${edgeKey}-adj-line`}>
-                      <path
-                        d={path}
-                        fill="none"
-                        strokeWidth={5}
-                        strokeOpacity={0.14}
-                        strokeLinecap="round"
-                        stroke={edgeMeta.graphGlow}
-                      />
-                      <path
-                        d={path}
-                        fill="none"
-                        stroke={edgeSolid}
-                        strokeWidth={3}
-                        strokeOpacity={1}
-                        strokeLinecap="round"
-                        strokeDasharray={!bothDone ? edgeMeta.dashArray : undefined}
-                      />
-                    </g>
-                  );
-                }
-                
-                const ports = edgePortMap.get(edgeKey);
-                if (!ports) return null;
-
-                const itemDone = item.is_completed === 1;
-                const nextDone = next.is_completed === 1;
-                const bothDone = itemDone && nextDone;
-                const oneDone = itemDone !== nextDone;
-                const edgeMeta = connectionKindMeta[conn.kind];
-                const edgeSolid = bothDone ? "rgb(16,185,129)" : edgeMeta.graphStroke;
-                const offset =
-                  (connectionEdgeOffsets.get(edgeKey) ?? 0) +
-                  (noOverlapOffsets.get(edgeKey) ?? 0);
-                const edgeStrokeWidth = 3;
-                const fromP = ports.from;
-                const toP = ports.to;
-                const fromAdj = fromP;
-                const toAdj = toP;
-                const pathData = curvePath(fromAdj, toAdj, offset);
-                const path = pathData.d;
-                const isStraight =
-                  Math.abs(fromAdj.x - toAdj.x) < 1 || Math.abs(fromAdj.y - toAdj.y) < 1;
-                const partialGradId = `edge-partial-${conn.id}-${item.todo_id}-${next.todo_id}`;
-
-                return (
-                  <g key={`${edgeKey}-edge`}>
-                    {oneDone && (
-                      <defs>
-                        <linearGradient
-                          id={partialGradId}
-                          x1={fromP.x}
-                          y1={fromP.y}
-                          x2={toP.x}
-                          y2={toP.y}
-                          gradientUnits="userSpaceOnUse"
-                        >
-                          {itemDone ? (
-                            <>
-                              <stop offset="0%" stopColor="rgb(16,185,129)" stopOpacity="1" />
-                              <stop offset="35%" stopColor="rgb(16,185,129)" stopOpacity="1" />
-                              <stop offset="65%" stopColor="rgb(99,102,241)" stopOpacity="1" />
-                              <stop offset="100%" stopColor="rgb(139,92,246)" stopOpacity="1" />
-                            </>
-                          ) : (
-                            <>
-                              <stop offset="0%" stopColor="rgb(99,102,241)" stopOpacity="1" />
-                              <stop offset="35%" stopColor="rgb(139,92,246)" stopOpacity="1" />
-                              <stop offset="65%" stopColor="rgb(16,185,129)" stopOpacity="1" />
-                              <stop offset="100%" stopColor="rgb(16,185,129)" stopOpacity="1" />
-                            </>
-                          )}
-                        </linearGradient>
-                      </defs>
-                    )}
-                    <g mask="url(#edge-under-node-mask)">
-                      {/* Shadow */}
-                      <path
-                        d={path}
-                        fill="none"
-                        strokeWidth={5}
-                        strokeOpacity={0.14}
-                        strokeLinecap="round"
-                        stroke={edgeMeta.graphGlow}
-                      />
-                      {/* Main line */}
-                      <path
-                        d={path}
-                        fill="none"
-                        stroke={
-                          isStraight
-                            ? edgeSolid
-                            : bothDone
-                            ? "url(#line-done)"
-                            : oneDone
-                            ? `url(#${partialGradId})`
-                            : edgeSolid
-                        }
-                        strokeWidth={edgeStrokeWidth}
-                        strokeOpacity={1}
-                        strokeLinecap="round"
-                        strokeDasharray={!bothDone && !oneDone ? edgeMeta.dashArray : undefined}
-                      />
-                    </g>
-                  </g>
-                );
-              })}
-          </svg>
+          <GraphEdgeBackgroundLayer
+            canvasSize={canvasSize}
+            visibleNodeEntries={visibleNodeEntries}
+            edgeRenderEntries={edgeRenderEntries}
+          />
 
           {/* Interactive SVG layer — on top for cuts, junctions, particles (zIndex 5) */}
-          <svg
-            className="absolute inset-0"
-            width={canvasSize.w}
-            height={canvasSize.h}
-            style={{
-              zIndex: 5,
-              pointerEvents: "none",
-              cursor: isCutMode ? CUT_CURSOR : "default",
-            }}
+          <GraphEdgeInteractiveLayer
+            canvasSize={canvasSize}
+            edgeRenderEntries={edgeRenderEntries}
+            isCutMode={isCutMode}
+            hoverEdgeKey={hoverEdgeKey}
+            setHoverEdgeKey={setHoverEdgeKey}
+            cutEdge={cutEdge}
+            openConnectionEdgeInspector={openConnectionEdgeInspector}
           >
-            <defs>
-              <filter id="glow">
-                <feGaussianBlur stdDeviation="3" result="blur" />
-                <feMerge>
-                  <feMergeNode in="blur" />
-                  <feMergeNode in="SourceGraphic" />
-                </feMerge>
-              </filter>
-              <filter id="cut-glow">
-                <feGaussianBlur stdDeviation="3.5" result="blur" />
-                <feMerge>
-                  <feMergeNode in="blur" />
-                  <feMergeNode in="SourceGraphic" />
-                </feMerge>
-              </filter>
-              <marker id="arr" markerWidth="6" markerHeight="4.5" refX="6" refY="2.25" orient="auto">
-                <polygon points="0 0, 6 2.25, 0 4.5" fill="rgb(99,102,241)" fillOpacity="1" />
-              </marker>
-              <marker id="arr-done" markerWidth="6" markerHeight="4.5" refX="6" refY="2.25" orient="auto">
-                <polygon points="0 0, 6 2.25, 0 4.5" fill="rgb(16,185,129)" fillOpacity="1" />
-              </marker>
-            </defs>
-
-            {/* Junction dots + cut areas + arrows + particles */}
-            {groupEdges.map((edge) => {
-                const conn = edge.conn;
-                const item = conn.items.find((candidate) => candidate.todo_id === edge.fromId);
-                const next = conn.items.find((candidate) => candidate.todo_id === edge.toId);
-                if (!item || !next) return null;
-                const edgeKey = edge.key;
-                const isCuttable = conn.items.length >= 2;
-                const isHoverCut = isCutMode && isCuttable && hoverEdgeKey === edgeKey;
-                const adjKey = canonicalPairKey(edge.fromId, edge.toId);
-                if (connectedAdjacents.has(adjKey)) {
-                  const touch = getClosestOppositePortsAt(
-                    positions,
-                    edge.fromId,
-                    edge.toId,
-                    Number.POSITIVE_INFINITY,
-                    getNodeHeightForId
-                  );
-                  if (!touch) return null;
-                  const cx = (touch.from.x + touch.to.x) / 2;
-                  const cy = (touch.from.y + touch.to.y) / 2;
-                  const bothItemsDone = item.is_completed === 1 && next.is_completed === 1;
-                  if (!isCutMode) {
-                    // Render junction dot
-                    return (
-                      <g key={`${edgeKey}-adj`}>
-                        <circle
-                          cx={cx}
-                          cy={cy}
-                          r={14}
-                          fill="transparent"
-                          style={{ pointerEvents: "all", cursor: "pointer" }}
-                          onClick={() => {
-                            openConnectionEdgeInspector(conn.id, edge.fromId, edge.toId);
-                          }}
-                        />
-                        <circle
-                          cx={cx} cy={cy} r={9}
-                          fill={bothItemsDone ? "rgba(16,185,129,0.15)" : "rgba(99,102,241,0.15)"}
-                          stroke={bothItemsDone ? "rgb(16,185,129)" : "rgb(99,102,241)"}
-                          strokeOpacity={0.6}
-                          strokeWidth={1.5}
-                        />
-                        <circle cx={cx} cy={cy} r={4} fill={bothItemsDone ? "rgb(16,185,129)" : "rgb(99,102,241)"} />
-                      </g>
-                    );
-                  }
-                  return (
-                    <g key={`${edgeKey}-adj-cut`}>
-                      <circle
-                        cx={cx}
-                        cy={cy}
-                        r={15}
-                        fill="transparent"
-                        style={{ pointerEvents: "all", cursor: CUT_CURSOR }}
-                        onMouseEnter={() => setHoverEdgeKey(edgeKey)}
-                        onMouseLeave={() => setHoverEdgeKey((prev) => (prev === edgeKey ? null : prev))}
-                        onClick={() => cutEdge(conn.id, edge.fromId, edge.toId)}
-                      />
-                      <circle
-                        cx={cx}
-                        cy={cy}
-                        r={8}
-                        fill="rgba(244,63,94,0.95)"
-                        stroke="rgba(255,255,255,0.85)"
-                        strokeWidth={1.5}
-                        style={{ pointerEvents: "none" }}
-                        filter={isHoverCut ? "url(#cut-glow)" : undefined}
-                      />
-                      <path
-                        d={`M${cx - 2.5},${cy - 2.8} L${cx + 3.2},${cy + 2.6} M${cx - 2.5},${cy + 2.8} L${cx + 3.2},${cy - 2.6}`}
-                        stroke="white"
-                        strokeWidth={1.3}
-                        strokeLinecap="round"
-                        style={{ pointerEvents: "none" }}
-                      />
-                      <circle cx={cx - 3.6} cy={cy - 2.8} r={1.1} fill="none" stroke="white" strokeWidth={1} />
-                      <circle cx={cx - 3.6} cy={cy + 2.8} r={1.1} fill="none" stroke="white" strokeWidth={1} />
-                    </g>
-                  );
-                }
-                const ports = edgePortMap.get(edgeKey);
-                if (!ports) return null;
-                const edgeMeta = connectionKindMeta[conn.kind];
-
-                const itemDone = item.is_completed === 1;
-                const nextDone = next.is_completed === 1;
-                const bothDone = itemDone && nextDone;
-                const offset =
-                  (connectionEdgeOffsets.get(edgeKey) ?? 0) +
-                  (noOverlapOffsets.get(edgeKey) ?? 0);
-                const fromP = ports.from;
-                const toP = ports.to;
-                const fromAdj = fromP;
-                const toAdj = toP;
-                const pathData = curvePath(fromAdj, toAdj, offset);
-                const path = pathData.d;
-
-                // Arrow at true midpoint
-                const t = 0.5;
-                const mt = 1 - t;
-                const p0 = pathData.start;
-                const p1 = pathData.c1;
-                const p2 = pathData.c2;
-                const p3 = pathData.end;
-
-                const mid = {
-                  x:
-                    mt * mt * mt * p0.x +
-                    3 * mt * mt * t * p1!.x +
-                    3 * mt * t * t * p2!.x +
-                    t * t * t * p3.x,
-                  y:
-                    mt * mt * mt * p0.y +
-                    3 * mt * mt * t * p1!.y +
-                    3 * mt * t * t * p2!.y +
-                    t * t * t * p3.y,
-                };
-
-                // Adaptive arrow direction: follow local edge tangent, but keep chain order.
-                const forward = { x: p3.x - p0.x, y: p3.y - p0.y };
-                const tangent = {
-                  x:
-                    3 * mt * mt * (p1!.x - p0.x) +
-                    6 * mt * t * (p2!.x - p1!.x) +
-                    3 * t * t * (p3.x - p2!.x),
-                  y:
-                    3 * mt * mt * (p1!.y - p0.y) +
-                    6 * mt * t * (p2!.y - p1!.y) +
-                    3 * t * t * (p3.y - p2!.y),
-                };
-                const tangentLen = Math.hypot(tangent.x, tangent.y) || 1;
-                let dir = { x: tangent.x / tangentLen, y: tangent.y / tangentLen };
-                const dot = dir.x * forward.x + dir.y * forward.y;
-                if (dot < 0) dir = { x: -dir.x, y: -dir.y };
-                const arrowLen = 12;
-                const arrowW = 8;
-                const tip = {
-                  x: mid.x + dir.x * (arrowLen / 2),
-                  y: mid.y + dir.y * (arrowLen / 2),
-                };
-                const base = {
-                  x: mid.x - dir.x * (arrowLen / 2),
-                  y: mid.y - dir.y * (arrowLen / 2),
-                };
-                const perp = { x: -dir.y, y: dir.x };
-                const left = {
-                  x: base.x + perp.x * (arrowW / 2),
-                  y: base.y + perp.y * (arrowW / 2),
-                };
-                const right = {
-                  x: base.x - perp.x * (arrowW / 2),
-                  y: base.y - perp.y * (arrowW / 2),
-                };
-
-                return (
-                  <g key={`${edgeKey}-interactive`}>
-                    {/* Glow edge when hovering in cut mode */}
-                    {isHoverCut && (
-                      <path
-                        d={path}
-                        fill="none"
-                        stroke="rgb(239,68,68)"
-                        strokeWidth={6}
-                        strokeOpacity={0.6}
-                        strokeLinecap="round"
-                        filter="url(#cut-glow)"
-                        style={{ pointerEvents: "none" }}
-                      />
-                    )}
-                    {/* Cut hit area */}
-                    {isCutMode && isCuttable && (
-                      <path
-                        d={path}
-                        fill="none"
-                        stroke="transparent"
-                        strokeWidth={18}
-                        strokeLinecap="round"
-                        style={{ pointerEvents: "stroke", cursor: CUT_CURSOR }}
-                        onMouseEnter={() => setHoverEdgeKey(edgeKey)}
-                        onMouseLeave={() => setHoverEdgeKey((prev) => (prev === edgeKey ? null : prev))}
-                        onClick={() => cutEdge(conn.id, edge.fromId, edge.toId)}
-                      />
-                    )}
-                    {!isCutMode && (
-                      <path
-                        d={path}
-                        fill="none"
-                        stroke="transparent"
-                        strokeWidth={16}
-                        strokeLinecap="round"
-                        style={{ pointerEvents: "stroke", cursor: "pointer" }}
-                        onClick={() => {
-                          openConnectionEdgeInspector(conn.id, edge.fromId, edge.toId);
-                        }}
-                      />
-                    )}
-                    {/* Midpoint arrow */}
-                    <polygon
-                      points={`${tip.x},${tip.y} ${left.x},${left.y} ${right.x},${right.y}`}
-                      fill={
-                        isHoverCut
-                          ? "rgb(239,68,68)"
-                          : bothDone
-                          ? "rgb(16,185,129)"
-                          : edgeMeta.graphStroke
-                      }
-                      fillOpacity={isHoverCut ? 0.85 : 0.7}
-                    />
-                    {/* Animated particle */}
-                    {!conn.is_fully_complete && !isCutMode && (
-                      <circle r="3.5" fill={edgeMeta.graphStroke} filter="url(#glow)">
-                        <animate attributeName="opacity" values="1;0.4;1" dur="2s" repeatCount="indefinite" />
-                        <animateMotion dur="2.5s" repeatCount="indefinite" path={path} />
-                        <animate attributeName="r" values="3;4.5;3" dur="2.5s" repeatCount="indefinite" />
-                      </circle>
-                    )}
-                  </g>
-                );
-              })}
 
             {/* Active drag line */}
             {connectDrag &&
@@ -3071,287 +3054,24 @@ export default function GraphView() {
                   </g>
                 );
               })()}
-          </svg>
+          </GraphEdgeInteractiveLayer>
 
-          {/* ── Node layer ─────────────────────────── */}
-          <div className="absolute inset-0" style={{ zIndex: 2, pointerEvents: isCutMode ? "none" : "auto" }}>
-            <div className="absolute inset-0 pointer-events-none" style={{ zIndex: 60 }}>
-              {/* Junction dots are now rendered in SVG layer above node cards */}
-            </div>
-            {todos.map((todo) => {
-              const pos = positions[todo.id];
-              if (!pos) return null;
-              const nodeHeight = getNodeHeightForId(todo.id);
-              const isCompleted = todo.is_completed === 1;
-              const isDragging = draggingNode === todo.id;
-              const isTarget = hoverTarget === todo.id;
-              const conns = connectionCount[todo.id] ?? 0;
-              const canConnect = !isCompleted;
-              const hidePort = (side: PortSide) =>
-                sharedAdjacentPorts.hidden.has(`${todo.id}:${side}`);
-
-              const isNext = nextAvailableTodoIds.has(todo.id);
-              const hasDescription = Boolean(todo.description?.trim());
-              const isExpanded = hasDescription && expandedDescriptionIds.has(todo.id);
-
-              const isConnected = conns > 0;
-              const badgeNumber = isCompleted
-                ? completionOrder[todo.id] ?? connectionOrder[todo.id] ?? 1
-                : connectionOrder[todo.id] ?? 1;
-              const nodeLayer = isDragging
-                ? 80
-                : isExpanded
-                ? 70
-                : hidePort("right") || hidePort("bottom")
-                ? 40
-                : hidePort("left") || hidePort("top")
-                ? 20
-                : 10;
-
-              return (
-                <div
-                  key={todo.id}
-                  data-todo-id={todo.id}
-                  className="absolute select-none"
-                  style={{
-                    left: pos.x,
-                    top: pos.y,
-                    width: NODE_W,
-                    height: nodeHeight,
-                    zIndex: nodeLayer,
-                    transition: isDragging ? "none" : "height 0.16s ease-out, box-shadow 0.14s ease-out",
-                  }}
-                >
-                  {/* Glow ring when targeted */}
-                  {isTarget && (
-                    <div
-                      className="absolute -inset-3 rounded-2xl pointer-events-none"
-                      style={{
-                        background: "radial-gradient(ellipse, rgba(99,102,241,0.15) 0%, transparent 70%)",
-                        border: "2px solid rgba(99,102,241,0.4)",
-                        borderRadius: "16px",
-                        animation: "pulse 1.5s ease-in-out infinite",
-                        zIndex: -1,
-                      }}
-                    />
-                  )}
-
-                  {/* Card */}
-                  <div
-                    onPointerDown={(e) => onNodeCardPointerDown(e, todo.id)}
-                    onPointerUp={clearLongPress}
-                    onPointerCancel={clearLongPress}
-                    onPointerLeave={clearLongPress}
-                    onDoubleClick={() => {
-                      if (!isDragging) {
-                        openTodoInspector(todo.id);
-                      }
-                    }}
-                    className={`relative h-full rounded-xl border-2 transition-shadow duration-150 ${
-                      todo.high_priority === 1 ? "priority-warning" : ""
-                    } ${
-                      isDragging
-                        ? "shadow-2xl shadow-indigo-500/20 scale-[1.04]"
-                        : isTarget
-                        ? "shadow-xl shadow-indigo-400/30 scale-[1.02]"
-                        : "shadow-md hover:shadow-lg"
-                    } ${
-                      isCompleted
-                        ? isConnected
-                          ? "bg-emerald-50 dark:bg-emerald-950/20 border-emerald-500/70"
-                          : "bg-slate-50 dark:bg-slate-900/80 border-emerald-400/50 opacity-70"
-                        : isNext
-                        ? "bg-gradient-to-br from-indigo-50 to-white dark:from-indigo-950/50 dark:to-slate-800 border-indigo-500 ring-2 ring-indigo-400/20"
-                        : isConnected
-                        ? "bg-white dark:bg-slate-800 border-indigo-400/50"
-                        : "bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700"
-                    }`}
-                  >
-                    {/* Drag handle + toggle */}
-                    <div className="flex flex-col h-full">
-                      <div
-                        onPointerDown={(e) => onNodeDown(e, todo.id)}
-                        className={`flex gap-2 px-3 py-2.5 cursor-grab active:cursor-grabbing touch-none transition-colors ${
-                          isExpanded
-                            ? "items-start rounded-t-[10px] hover:bg-slate-50 dark:hover:bg-slate-700/40"
-                            : "h-full items-center rounded-[10px]"
-                        }`}
-                      >
-                        <button
-                          onPointerDown={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                          }}
-                          onMouseDown={(e) => e.stopPropagation()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleToggle(todo.id);
-                          }}
-                          className={`mt-0.5 flex-shrink-0 w-4 h-4 rounded border-2 flex items-center justify-center transition-colors duration-150 ${
-                            isCompleted
-                              ? "bg-emerald-500 border-emerald-500 text-white"
-                              : "border-slate-300 dark:border-slate-600 hover:border-indigo-400"
-                          }`}
-                          title="Toggle completion"
-                        >
-                          {isCompleted && <Check size={9} strokeWidth={3} />}
-                        </button>
-                        <div className="min-w-0 flex-1">
-                          <p
-                            className={`text-[13px] font-medium leading-tight whitespace-pre-wrap break-words ${
-                              isCompleted
-                                ? "line-through text-slate-400 dark:text-slate-500"
-                                : "text-slate-800 dark:text-slate-100"
-                            }`}
-                          >
-                            {todo.title}
-                          </p>
-                          {isNext && !isCompleted && (
-                            <span className="mt-1 inline-flex items-center gap-0.5 rounded-md bg-indigo-500/10 px-1.5 py-0.5 text-[9px] font-bold text-indigo-600 dark:text-indigo-400 animate-pulse">
-                              <Zap size={8} /> NEXT
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex flex-col items-end gap-1 self-start">
-                          {isCompleted && (
-                            <div className="mt-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-emerald-500 shadow-sm shadow-emerald-500/30">
-                              <Check size={9} strokeWidth={3} className="text-white" />
-                            </div>
-                          )}
-                          {hasDescription && (
-                            <button
-                              type="button"
-                              onPointerDown={(e) => {
-                                e.preventDefault();
-                                e.stopPropagation();
-                              }}
-                              onMouseDown={(e) => e.stopPropagation()}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleDescription(todo.id);
-                              }}
-                              className="inline-flex h-5 w-5 items-center justify-center rounded-md border border-slate-200 bg-white/80 text-slate-500 transition-colors hover:border-indigo-300 hover:text-indigo-600 dark:border-slate-600 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:border-indigo-500 dark:hover:text-indigo-400"
-                              title={isExpanded ? "Hide description" : "Show description"}
-                            >
-                              {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      {isExpanded && hasDescription && (
-                        <div className="px-3 pb-3 pt-0">
-                          <div className="border-t border-slate-200/70 pl-6 pr-8 pt-3 dark:border-slate-700/70">
-                            <p className="text-[10px] leading-[1.35] whitespace-pre-line break-words text-slate-500 dark:text-slate-400">
-                              {todo.description}
-                            </p>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Completed badge above own node boundary */}
-                    {conns > 0 && isCompleted && (
-                      <div
-                        className="absolute w-5 h-5 rounded-full text-white text-[9px] font-bold flex items-center justify-center shadow-sm pointer-events-none bg-emerald-500 shadow-emerald-500/30"
-                        style={{
-                          top: -10,
-                          right: hidePort("right") ? -3 : -10,
-                          zIndex: 60,
-                        }}
-                      >
-                        {badgeNumber}
-                      </div>
-                    )}
-
-                    {/* ── Ports ─────────────────────── */}
-                    {!hidePort("top") && (
-                      <Port
-                        side="top"
-                        canConnect={canConnect}
-                        isActive={connectDrag?.fromTodoId === todo.id && connectDrag.fromPortSide === "top"}
-                        onPointerDown={(e) => onPortDown(e, todo.id, "top")}
-                        onHoverChange={(hovered) =>
-                          setHoverPort(hovered ? { todoId: todo.id, side: "top" } : null)
-                        }
-                        edgeColor={portFillByKey.get(`${todo.id}:top`)}
-                      />
-                    )}
-                    {!hidePort("left") && (
-                      <Port
-                        side="left"
-                        canConnect={canConnect}
-                        isActive={connectDrag?.fromTodoId === todo.id && connectDrag.fromPortSide === "left"}
-                        onPointerDown={(e) => onPortDown(e, todo.id, "left")}
-                        onHoverChange={(hovered) =>
-                          setHoverPort(hovered ? { todoId: todo.id, side: "left" } : null)
-                        }
-                        edgeColor={portFillByKey.get(`${todo.id}:left`)}
-                      />
-                    )}
-                    {!hidePort("right") && (
-                      <Port
-                        side="right"
-                        canConnect={canConnect}
-                        isActive={connectDrag?.fromTodoId === todo.id && connectDrag.fromPortSide === "right"}
-                        onPointerDown={(e) => onPortDown(e, todo.id, "right")}
-                        onHoverChange={(hovered) =>
-                          setHoverPort(hovered ? { todoId: todo.id, side: "right" } : null)
-                        }
-                        edgeColor={portFillByKey.get(`${todo.id}:right`)}
-                      />
-                    )}
-                    {!hidePort("bottom") && (
-                      <Port
-                        side="bottom"
-                        canConnect={canConnect}
-                        isActive={connectDrag?.fromTodoId === todo.id && connectDrag.fromPortSide === "bottom"}
-                        onPointerDown={(e) => onPortDown(e, todo.id, "bottom")}
-                        onHoverChange={(hovered) =>
-                          setHoverPort(hovered ? { todoId: todo.id, side: "bottom" } : null)
-                        }
-                        edgeColor={portFillByKey.get(`${todo.id}:bottom`)}
-                      />
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-            <div className="absolute inset-0 pointer-events-none" style={{ zIndex: 95 }}>
-              {todos.map((todo) => {
-                const pos = positions[todo.id];
-                if (!pos) return null;
-                const conns = connectionCount[todo.id] ?? 0;
-                if (conns <= 0) return null;
-
-                const isCompleted = todo.is_completed === 1;
-                const isNext = nextAvailableTodoIds.has(todo.id);
-                if (isCompleted) return null;
-                const badgeNumber = isCompleted
-                  ? completionOrder[todo.id] ?? connectionOrder[todo.id] ?? 1
-                  : connectionOrder[todo.id] ?? 1;
-
-                const hideRight = sharedAdjacentPorts.hidden.has(`${todo.id}:right`);
-                const badgeRight = hideRight ? -3 : -10;
-                const left = pos.x + NODE_W - 20 - badgeRight;
-                const top = pos.y - 10;
-
-                return (
-                  <div
-                    key={`badge-front-${todo.id}`}
-                    className={`absolute w-5 h-5 rounded-full text-white text-[9px] font-bold flex items-center justify-center shadow-sm ${
-                      isCompleted
-                        ? "bg-emerald-500 shadow-emerald-500/30"
-                        : "bg-indigo-500 shadow-indigo-500/30"
-                    }`}
-                    style={{ left, top, zIndex: isNext ? 95 : 85 }}
-                  >
-                    {badgeNumber}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+          <GraphNodeLayer
+            visibleNodeEntries={visibleNodeEntries}
+            draggingNode={draggingNode}
+            hoverTarget={hoverTarget}
+            connectDrag={connectDrag}
+            isCutMode={isCutMode}
+            portFillByKey={portFillByKey}
+            setHoverPort={setHoverPort}
+            onNodeCardPointerDown={onNodeCardPointerDown}
+            clearLongPress={clearLongPress}
+            openTodoInspector={openTodoInspector}
+            onNodeDown={onNodeDown}
+            handleToggle={handleToggle}
+            toggleDescription={toggleDescription}
+            onPortDown={onPortDown}
+          />
 
           </div>{/* end scaled inner virtual canvas */}
           </div>{/* end inner virtual canvas */}
@@ -3366,6 +3086,632 @@ export default function GraphView() {
     </div>
   );
 }
+
+const GraphEdgeBackgroundLayer = memo(function GraphEdgeBackgroundLayer({
+  canvasSize,
+  visibleNodeEntries,
+  edgeRenderEntries,
+}: {
+  canvasSize: { w: number; h: number };
+  visibleNodeEntries: VisibleNodeEntry[];
+  edgeRenderEntries: EdgeRenderEntry[];
+}) {
+  return (
+    <svg
+      className="absolute inset-0"
+      width={canvasSize.w}
+      height={canvasSize.h}
+      style={{
+        zIndex: 1,
+        pointerEvents: "none",
+      }}
+    >
+      <defs>
+        <linearGradient id="line-grad" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0%" stopColor="rgb(99,102,241)" stopOpacity="1" />
+          <stop offset="100%" stopColor="rgb(139,92,246)" stopOpacity="1" />
+        </linearGradient>
+        <linearGradient id="line-done" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0%" stopColor="rgb(16,185,129)" stopOpacity="1" />
+          <stop offset="100%" stopColor="rgb(20,184,166)" stopOpacity="1" />
+        </linearGradient>
+        <mask id="edge-under-node-mask" maskUnits="userSpaceOnUse">
+          <rect x="0" y="0" width={canvasSize.w} height={canvasSize.h} fill="white" />
+          {visibleNodeEntries.map(({ todo, pos, nodeHeight }) => (
+            <rect
+              key={`edge-mask-${todo.id}`}
+              x={pos.x + 3}
+              y={pos.y + 3}
+              width={Math.max(0, NODE_W - 6)}
+              height={Math.max(0, nodeHeight - 6)}
+              rx={10}
+              ry={10}
+              fill="white"
+              fillOpacity={0.68}
+            />
+          ))}
+        </mask>
+      </defs>
+
+      {edgeRenderEntries.map((edgeEntry) => {
+        const {
+          key: edgeKey,
+          adjacentTouch,
+          adjacentPath,
+          bothDone,
+          curvedGeometry,
+          edgeMeta,
+          edgeSolid,
+          itemDone,
+          oneDone,
+        } = edgeEntry;
+        if (adjacentTouch) {
+          return (
+            <g key={`${edgeKey}-adj-line`}>
+              <path
+                d={adjacentPath!}
+                fill="none"
+                strokeWidth={5}
+                strokeOpacity={0.14}
+                strokeLinecap="round"
+                stroke={edgeMeta.graphGlow}
+              />
+              <path
+                d={adjacentPath!}
+                fill="none"
+                stroke={edgeSolid}
+                strokeWidth={3}
+                strokeOpacity={1}
+                strokeLinecap="round"
+                strokeDasharray={!bothDone ? edgeMeta.dashArray : undefined}
+              />
+            </g>
+          );
+        }
+        if (!curvedGeometry) return null;
+        const fromP = curvedGeometry.fromP;
+        const toP = curvedGeometry.toP;
+        const path = curvedGeometry.path;
+        const isStraight = curvedGeometry.isStraight;
+        const partialGradId = curvedGeometry.partialGradId;
+
+        return (
+          <g key={`${edgeKey}-edge`}>
+            {oneDone && (
+              <defs>
+                <linearGradient
+                  id={partialGradId}
+                  x1={fromP.x}
+                  y1={fromP.y}
+                  x2={toP.x}
+                  y2={toP.y}
+                  gradientUnits="userSpaceOnUse"
+                >
+                  {itemDone ? (
+                    <>
+                      <stop offset="0%" stopColor="rgb(16,185,129)" stopOpacity="1" />
+                      <stop offset="35%" stopColor="rgb(16,185,129)" stopOpacity="1" />
+                      <stop offset="65%" stopColor="rgb(99,102,241)" stopOpacity="1" />
+                      <stop offset="100%" stopColor="rgb(139,92,246)" stopOpacity="1" />
+                    </>
+                  ) : (
+                    <>
+                      <stop offset="0%" stopColor="rgb(99,102,241)" stopOpacity="1" />
+                      <stop offset="35%" stopColor="rgb(139,92,246)" stopOpacity="1" />
+                      <stop offset="65%" stopColor="rgb(16,185,129)" stopOpacity="1" />
+                      <stop offset="100%" stopColor="rgb(16,185,129)" stopOpacity="1" />
+                    </>
+                  )}
+                </linearGradient>
+              </defs>
+            )}
+            <g mask="url(#edge-under-node-mask)">
+              <path
+                d={path}
+                fill="none"
+                strokeWidth={5}
+                strokeOpacity={0.14}
+                strokeLinecap="round"
+                stroke={edgeMeta.graphGlow}
+              />
+              <path
+                d={path}
+                fill="none"
+                stroke={
+                  isStraight
+                    ? edgeSolid
+                    : bothDone
+                    ? "url(#line-done)"
+                    : oneDone
+                    ? `url(#${partialGradId})`
+                    : edgeSolid
+                }
+                strokeWidth={3}
+                strokeOpacity={1}
+                strokeLinecap="round"
+                strokeDasharray={!bothDone && !oneDone ? edgeMeta.dashArray : undefined}
+              />
+            </g>
+          </g>
+        );
+      })}
+    </svg>
+  );
+});
+
+const GraphEdgeInteractiveLayer = memo(function GraphEdgeInteractiveLayer({
+  canvasSize,
+  edgeRenderEntries,
+  isCutMode,
+  hoverEdgeKey,
+  setHoverEdgeKey,
+  cutEdge,
+  openConnectionEdgeInspector,
+  children,
+}: {
+  canvasSize: { w: number; h: number };
+  edgeRenderEntries: EdgeRenderEntry[];
+  isCutMode: boolean;
+  hoverEdgeKey: string | null;
+  setHoverEdgeKey: React.Dispatch<React.SetStateAction<string | null>>;
+  cutEdge: (connectionId: string, fromId: string, toId: string) => void;
+  openConnectionEdgeInspector: (connectionId: string, fromId: string, toId: string) => void;
+  children?: React.ReactNode;
+}) {
+  return (
+    <svg
+      className="absolute inset-0"
+      width={canvasSize.w}
+      height={canvasSize.h}
+      style={{
+        zIndex: 5,
+        pointerEvents: "none",
+        cursor: isCutMode ? CUT_CURSOR : "default",
+      }}
+    >
+      <defs>
+        <filter id="glow">
+          <feGaussianBlur stdDeviation="3" result="blur" />
+          <feMerge>
+            <feMergeNode in="blur" />
+            <feMergeNode in="SourceGraphic" />
+          </feMerge>
+        </filter>
+        <filter id="cut-glow">
+          <feGaussianBlur stdDeviation="3.5" result="blur" />
+          <feMerge>
+            <feMergeNode in="blur" />
+            <feMergeNode in="SourceGraphic" />
+          </feMerge>
+        </filter>
+        <marker id="arr" markerWidth="6" markerHeight="4.5" refX="6" refY="2.25" orient="auto">
+          <polygon points="0 0, 6 2.25, 0 4.5" fill="rgb(99,102,241)" fillOpacity="1" />
+        </marker>
+        <marker id="arr-done" markerWidth="6" markerHeight="4.5" refX="6" refY="2.25" orient="auto">
+          <polygon points="0 0, 6 2.25, 0 4.5" fill="rgb(16,185,129)" fillOpacity="1" />
+        </marker>
+      </defs>
+
+      {edgeRenderEntries.map((edgeEntry) => {
+        const { key: edgeKey, adjacentTouch, bothDone, conn, curvedGeometry, edge, edgeMeta, isCuttable } = edgeEntry;
+        const isHoverCut = isCutMode && isCuttable && hoverEdgeKey === edgeKey;
+        if (adjacentTouch) {
+          const cx = adjacentTouch.cx;
+          const cy = adjacentTouch.cy;
+          if (!isCutMode) {
+            return (
+              <g key={`${edgeKey}-adj`}>
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={14}
+                  fill="transparent"
+                  style={{ pointerEvents: "all", cursor: "pointer" }}
+                  onClick={() => {
+                    openConnectionEdgeInspector(conn.id, edge.fromId, edge.toId);
+                  }}
+                />
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={9}
+                  fill={bothDone ? "rgba(16,185,129,0.15)" : "rgba(99,102,241,0.15)"}
+                  stroke={bothDone ? "rgb(16,185,129)" : "rgb(99,102,241)"}
+                  strokeOpacity={0.6}
+                  strokeWidth={1.5}
+                />
+                <circle cx={cx} cy={cy} r={4} fill={bothDone ? "rgb(16,185,129)" : "rgb(99,102,241)"} />
+              </g>
+            );
+          }
+          return (
+            <g key={`${edgeKey}-adj-cut`}>
+              <circle
+                cx={cx}
+                cy={cy}
+                r={15}
+                fill="transparent"
+                style={{ pointerEvents: "all", cursor: CUT_CURSOR }}
+                onMouseEnter={() => setHoverEdgeKey(edgeKey)}
+                onMouseLeave={() => setHoverEdgeKey((prev) => (prev === edgeKey ? null : prev))}
+                onClick={() => cutEdge(conn.id, edge.fromId, edge.toId)}
+              />
+              <circle
+                cx={cx}
+                cy={cy}
+                r={8}
+                fill="rgba(244,63,94,0.95)"
+                stroke="rgba(255,255,255,0.85)"
+                strokeWidth={1.5}
+                style={{ pointerEvents: "none" }}
+                filter={isHoverCut ? "url(#cut-glow)" : undefined}
+              />
+              <path
+                d={`M${cx - 2.5},${cy - 2.8} L${cx + 3.2},${cy + 2.6} M${cx - 2.5},${cy + 2.8} L${cx + 3.2},${cy - 2.6}`}
+                stroke="white"
+                strokeWidth={1.3}
+                strokeLinecap="round"
+                style={{ pointerEvents: "none" }}
+              />
+              <circle cx={cx - 3.6} cy={cy - 2.8} r={1.1} fill="none" stroke="white" strokeWidth={1} />
+              <circle cx={cx - 3.6} cy={cy + 2.8} r={1.1} fill="none" stroke="white" strokeWidth={1} />
+            </g>
+          );
+        }
+        if (!curvedGeometry) return null;
+        const path = curvedGeometry.path;
+        const tip = curvedGeometry.tip;
+        const left = curvedGeometry.left;
+        const right = curvedGeometry.right;
+
+        return (
+          <g key={`${edgeKey}-interactive`}>
+            {isHoverCut && (
+              <path
+                d={path}
+                fill="none"
+                stroke="rgb(239,68,68)"
+                strokeWidth={6}
+                strokeOpacity={0.6}
+                strokeLinecap="round"
+                filter="url(#cut-glow)"
+                style={{ pointerEvents: "none" }}
+              />
+            )}
+            {isCutMode && isCuttable && (
+              <path
+                d={path}
+                fill="none"
+                stroke="transparent"
+                strokeWidth={18}
+                strokeLinecap="round"
+                style={{ pointerEvents: "stroke", cursor: CUT_CURSOR }}
+                onMouseEnter={() => setHoverEdgeKey(edgeKey)}
+                onMouseLeave={() => setHoverEdgeKey((prev) => (prev === edgeKey ? null : prev))}
+                onClick={() => cutEdge(conn.id, edge.fromId, edge.toId)}
+              />
+            )}
+            {!isCutMode && (
+              <path
+                d={path}
+                fill="none"
+                stroke="transparent"
+                strokeWidth={16}
+                strokeLinecap="round"
+                style={{ pointerEvents: "stroke", cursor: "pointer" }}
+                onClick={() => {
+                  openConnectionEdgeInspector(conn.id, edge.fromId, edge.toId);
+                }}
+              />
+            )}
+            <polygon
+              points={`${tip.x},${tip.y} ${left.x},${left.y} ${right.x},${right.y}`}
+              fill={
+                isHoverCut
+                  ? "rgb(239,68,68)"
+                  : bothDone
+                  ? "rgb(16,185,129)"
+                  : edgeMeta.graphStroke
+              }
+              fillOpacity={isHoverCut ? 0.85 : 0.7}
+            />
+            {!conn.is_fully_complete && !isCutMode && (
+              <circle r="3.5" fill={edgeMeta.graphStroke} filter="url(#glow)">
+                <animate attributeName="opacity" values="1;0.4;1" dur="2s" repeatCount="indefinite" />
+                <animateMotion dur="2.5s" repeatCount="indefinite" path={path} />
+                <animate attributeName="r" values="3;4.5;3" dur="2.5s" repeatCount="indefinite" />
+              </circle>
+            )}
+          </g>
+        );
+      })}
+
+      {children}
+    </svg>
+  );
+});
+
+const GraphNodeLayer = memo(function GraphNodeLayer({
+  visibleNodeEntries,
+  draggingNode,
+  hoverTarget,
+  connectDrag,
+  isCutMode,
+  portFillByKey,
+  setHoverPort,
+  onNodeCardPointerDown,
+  clearLongPress,
+  openTodoInspector,
+  onNodeDown,
+  handleToggle,
+  toggleDescription,
+  onPortDown,
+}: {
+  visibleNodeEntries: VisibleNodeEntry[];
+  draggingNode: string | null;
+  hoverTarget: string | null;
+  connectDrag: DragState | null;
+  isCutMode: boolean;
+  portFillByKey: Map<string, string>;
+  setHoverPort: React.Dispatch<React.SetStateAction<{ todoId: string; side: PortSide } | null>>;
+  onNodeCardPointerDown: (e: ReactPointerEvent<HTMLDivElement>, id: string) => void;
+  clearLongPress: () => void;
+  openTodoInspector: (todoId: string) => void;
+  onNodeDown: (e: ReactPointerEvent, id: string) => void;
+  handleToggle: (todoId: string) => Promise<void>;
+  toggleDescription: (todoId: string) => void;
+  onPortDown: (e: ReactPointerEvent, id: string, side: PortSide) => void;
+}) {
+  return (
+    <div className="absolute inset-0" style={{ zIndex: 2, pointerEvents: isCutMode ? "none" : "auto" }}>
+      <div className="absolute inset-0 pointer-events-none" style={{ zIndex: 60 }}>
+        {/* Junction dots are now rendered in SVG layer above node cards */}
+      </div>
+      {visibleNodeEntries.map((entry) => {
+        const {
+          todo,
+          pos,
+          nodeHeight,
+          isCompleted,
+          conns,
+          canConnect,
+          isNext,
+          hasDescription,
+          isExpanded,
+          hideTop,
+          hideLeft,
+          hideRight,
+          hideBottom,
+          badgeNumber,
+          nodeLayer,
+        } = entry;
+        const isDragging = draggingNode === todo.id;
+        const isTarget = hoverTarget === todo.id;
+        const isConnected = conns > 0;
+
+        return (
+          <div
+            key={todo.id}
+            data-todo-id={todo.id}
+            className="absolute select-none"
+            style={{
+              left: pos.x,
+              top: pos.y,
+              width: NODE_W,
+              height: nodeHeight,
+              zIndex: nodeLayer,
+              transition: isDragging ? "none" : "height 0.16s ease-out, box-shadow 0.14s ease-out",
+            }}
+          >
+            {isTarget && (
+              <div
+                className="absolute -inset-3 rounded-2xl pointer-events-none"
+                style={{
+                  background: "radial-gradient(ellipse, rgba(99,102,241,0.15) 0%, transparent 70%)",
+                  border: "2px solid rgba(99,102,241,0.4)",
+                  borderRadius: "16px",
+                  animation: "pulse 1.5s ease-in-out infinite",
+                  zIndex: -1,
+                }}
+              />
+            )}
+
+            <div
+              onPointerDown={(e) => onNodeCardPointerDown(e, todo.id)}
+              onPointerUp={clearLongPress}
+              onPointerCancel={clearLongPress}
+              onPointerLeave={clearLongPress}
+              onDoubleClick={() => {
+                if (!isDragging) {
+                  openTodoInspector(todo.id);
+                }
+              }}
+              className={`relative h-full rounded-xl border-2 transition-shadow duration-150 ${
+                todo.high_priority === 1 ? "priority-warning" : ""
+              } ${
+                isDragging
+                  ? "shadow-2xl shadow-indigo-500/20 scale-[1.04]"
+                  : isTarget
+                  ? "shadow-xl shadow-indigo-400/30 scale-[1.02]"
+                  : "shadow-md hover:shadow-lg"
+              } ${
+                isCompleted
+                  ? isConnected
+                    ? "bg-emerald-50 dark:bg-emerald-950/20 border-emerald-500/70"
+                    : "bg-slate-50 dark:bg-slate-900/80 border-emerald-400/50 opacity-70"
+                  : isNext
+                  ? "bg-gradient-to-br from-indigo-50 to-white dark:from-indigo-950/50 dark:to-slate-800 border-indigo-500 ring-2 ring-indigo-400/20"
+                  : isConnected
+                  ? "bg-white dark:bg-slate-800 border-indigo-400/50"
+                  : "bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700"
+              }`}
+            >
+              <div className="flex flex-col h-full">
+                <div
+                  onPointerDown={(e) => onNodeDown(e, todo.id)}
+                  className={`flex gap-2 px-3 py-2.5 cursor-grab active:cursor-grabbing touch-none transition-colors ${
+                    isExpanded
+                      ? "items-start rounded-t-[10px] hover:bg-slate-50 dark:hover:bg-slate-700/40"
+                      : "h-full items-center rounded-[10px]"
+                  }`}
+                >
+                  <button
+                    onPointerDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleToggle(todo.id);
+                    }}
+                    className={`mt-0.5 flex-shrink-0 w-4 h-4 rounded border-2 flex items-center justify-center transition-colors duration-150 ${
+                      isCompleted
+                        ? "bg-emerald-500 border-emerald-500 text-white"
+                        : "border-slate-300 dark:border-slate-600 hover:border-indigo-400"
+                    }`}
+                    title="Toggle completion"
+                  >
+                    {isCompleted && <Check size={9} strokeWidth={3} />}
+                  </button>
+                  <div className="min-w-0 flex-1">
+                    <p
+                      className={`text-[13px] font-medium leading-tight whitespace-pre-wrap break-words ${
+                        isCompleted
+                          ? "line-through text-slate-400 dark:text-slate-500"
+                          : "text-slate-800 dark:text-slate-100"
+                      }`}
+                    >
+                      {todo.title}
+                    </p>
+                    {isNext && !isCompleted && (
+                      <span className="mt-1 inline-flex items-center gap-0.5 rounded-md bg-indigo-500/10 px-1.5 py-0.5 text-[9px] font-bold text-indigo-600 dark:text-indigo-400 animate-pulse">
+                        <Zap size={8} /> NEXT
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-col items-end gap-1 self-start">
+                    {isCompleted && (
+                      <div className="mt-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-emerald-500 shadow-sm shadow-emerald-500/30">
+                        <Check size={9} strokeWidth={3} className="text-white" />
+                      </div>
+                    )}
+                    {hasDescription && (
+                      <button
+                        type="button"
+                        onPointerDown={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                        }}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleDescription(todo.id);
+                        }}
+                        className="inline-flex h-5 w-5 items-center justify-center rounded-md border border-slate-200 bg-white/80 text-slate-500 transition-colors hover:border-indigo-300 hover:text-indigo-600 dark:border-slate-600 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:border-indigo-500 dark:hover:text-indigo-400"
+                        title={isExpanded ? "Hide description" : "Show description"}
+                      >
+                        {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {isExpanded && hasDescription && (
+                  <div className="px-3 pb-3 pt-0">
+                    <div className="border-t border-slate-200/70 pl-6 pr-8 pt-3 dark:border-slate-700/70">
+                      <p className="text-[10px] leading-[1.35] whitespace-pre-line break-words text-slate-500 dark:text-slate-400">
+                        {todo.description}
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {conns > 0 && isCompleted && (
+                <div
+                  className="absolute w-5 h-5 rounded-full text-white text-[9px] font-bold flex items-center justify-center shadow-sm pointer-events-none bg-emerald-500 shadow-emerald-500/30"
+                  style={{
+                    top: -10,
+                    right: hideRight ? -3 : -10,
+                    zIndex: 60,
+                  }}
+                >
+                  {badgeNumber}
+                </div>
+              )}
+
+              {!hideTop && (
+                <Port
+                  side="top"
+                  canConnect={canConnect}
+                  isActive={connectDrag?.fromTodoId === todo.id && connectDrag.fromPortSide === "top"}
+                  onPointerDown={(e) => onPortDown(e, todo.id, "top")}
+                  onHoverChange={(hovered) =>
+                    setHoverPort(hovered ? { todoId: todo.id, side: "top" } : null)
+                  }
+                  edgeColor={portFillByKey.get(`${todo.id}:top`)}
+                />
+              )}
+              {!hideLeft && (
+                <Port
+                  side="left"
+                  canConnect={canConnect}
+                  isActive={connectDrag?.fromTodoId === todo.id && connectDrag.fromPortSide === "left"}
+                  onPointerDown={(e) => onPortDown(e, todo.id, "left")}
+                  onHoverChange={(hovered) =>
+                    setHoverPort(hovered ? { todoId: todo.id, side: "left" } : null)
+                  }
+                  edgeColor={portFillByKey.get(`${todo.id}:left`)}
+                />
+              )}
+              {!hideRight && (
+                <Port
+                  side="right"
+                  canConnect={canConnect}
+                  isActive={connectDrag?.fromTodoId === todo.id && connectDrag.fromPortSide === "right"}
+                  onPointerDown={(e) => onPortDown(e, todo.id, "right")}
+                  onHoverChange={(hovered) =>
+                    setHoverPort(hovered ? { todoId: todo.id, side: "right" } : null)
+                  }
+                  edgeColor={portFillByKey.get(`${todo.id}:right`)}
+                />
+              )}
+              {!hideBottom && (
+                <Port
+                  side="bottom"
+                  canConnect={canConnect}
+                  isActive={connectDrag?.fromTodoId === todo.id && connectDrag.fromPortSide === "bottom"}
+                  onPointerDown={(e) => onPortDown(e, todo.id, "bottom")}
+                  onHoverChange={(hovered) =>
+                    setHoverPort(hovered ? { todoId: todo.id, side: "bottom" } : null)
+                  }
+                  edgeColor={portFillByKey.get(`${todo.id}:bottom`)}
+                />
+              )}
+            </div>
+          </div>
+        );
+      })}
+      <div className="absolute inset-0 pointer-events-none" style={{ zIndex: 95 }}>
+        {visibleNodeEntries.map((entry) => {
+          const { todo, conns, isCompleted, isNext, badgeNumber, badgeLeft: left, badgeTop: top } = entry;
+          if (conns <= 0 || isCompleted) return null;
+
+          return (
+            <div
+              key={`badge-front-${todo.id}`}
+              className="absolute w-5 h-5 rounded-full bg-indigo-500 text-white text-[9px] font-bold flex items-center justify-center shadow-sm shadow-indigo-500/30"
+              style={{ left, top, zIndex: isNext ? 95 : 85 }}
+            >
+              {badgeNumber}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+});
 
 /* ─── Port sub-component ───────────────────────────── */
 

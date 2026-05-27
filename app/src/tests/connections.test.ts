@@ -948,7 +948,7 @@ describe("Node Connections API", () => {
       const body = await res.json();
 
       expect(res.status).toBe(200);
-      expect(body.data.message).toContain("Connection deleted");
+      expect(body.data).toBeNull();
 
       // Connection should no longer exist
       const getRes = await ctx.app.request(

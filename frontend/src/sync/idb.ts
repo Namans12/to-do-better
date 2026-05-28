@@ -32,6 +32,9 @@ export interface PendingOperation {
     | "connection.delete";
   payload: Record<string, unknown>;
   createdAt: string;
+  // Number of failed replay attempts; used to drop poison operations instead of
+  // letting them wedge the queue forever.
+  attempts?: number;
 }
 
 interface SyncDbSchema {

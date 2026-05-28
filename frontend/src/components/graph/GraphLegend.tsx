@@ -1,7 +1,8 @@
+import { memo } from "react";
 import { GripVertical } from "lucide-react";
 import { connectionKindMeta } from "../../utils/connectionKinds";
 
-export default function GraphLegend({
+function GraphLegend({
   isFullscreen,
 }: {
   isFullscreen: boolean;
@@ -38,3 +39,5 @@ export default function GraphLegend({
     </div>
   );
 }
+
+export default memo(GraphLegend);

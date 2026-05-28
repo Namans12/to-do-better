@@ -9,7 +9,7 @@ import {
   Plus,
   Scissors,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import type { GraphLayoutMode } from "../../types";
 
 const layoutLabelMap: Record<GraphLayoutMode, string> = {
@@ -41,7 +41,7 @@ interface GraphToolbarProps {
   onQuickAdd?: () => void;
 }
 
-export default function GraphToolbar({
+function GraphToolbar({
   showPanel,
   isCutMode,
   isFullscreen,
@@ -203,3 +203,5 @@ export default function GraphToolbar({
     </div>
   );
 }
+
+export default memo(GraphToolbar);

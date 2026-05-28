@@ -3,6 +3,7 @@ import {
   useState,
   useEffect,
   useCallback,
+  useMemo,
   useRef,
   type ReactNode,
 } from "react";
@@ -248,33 +249,36 @@ function sortGroupsByRecentActivity(groups: Group[], todos: Todo[]): Group[] {
 }
 
 export function AppProvider({ children }: { children: ReactNode }) {
-  const [state, setState] = useState<AppState>({
-    groups: [],
-    selectedGroupId: null,
-    todos: [],
-    allTodos: [],
-    connections: [],
-    highlightTodoId: null,
-    currentView: "todos",
-    reorderMode: false,
-    loading: true,
-    sidebarOpen: true,
-    activeReminderAlarm: null,
-    settings: readSettings(),
-    shortcutHelpOpen: false,
-    authReady: !isSupabaseSyncEnabled,
-    session: null,
-    syncEnabled: isSupabaseSyncEnabled,
-    syncOnline: typeof navigator === "undefined" ? true : navigator.onLine,
-    passcodeLocked:
-      (readSettings().passcodeLockEnabled &&
-        !!readStoredPasscodeHash() &&
-        !isPasscodeUnlockedForSession()) ||
-      (readSettings().deviceAuthEnabled &&
-        isDeviceAuthConfigured() &&
-        !isDeviceAuthUnlockedForSession()),
-    deviceAuthAvailable: isDeviceAuthSupported(),
-    deviceAuthConfigured: isDeviceAuthConfigured(),
+  const [state, setState] = useState<AppState>(() => {
+    const initialSettings = readSettings();
+    return {
+      groups: [],
+      selectedGroupId: null,
+      todos: [],
+      allTodos: [],
+      connections: [],
+      highlightTodoId: null,
+      currentView: "todos",
+      reorderMode: false,
+      loading: true,
+      sidebarOpen: true,
+      activeReminderAlarm: null,
+      settings: initialSettings,
+      shortcutHelpOpen: false,
+      authReady: !isSupabaseSyncEnabled,
+      session: null,
+      syncEnabled: isSupabaseSyncEnabled,
+      syncOnline: typeof navigator === "undefined" ? true : navigator.onLine,
+      passcodeLocked:
+        (initialSettings.passcodeLockEnabled &&
+          !!readStoredPasscodeHash() &&
+          !isPasscodeUnlockedForSession()) ||
+        (initialSettings.deviceAuthEnabled &&
+          isDeviceAuthConfigured() &&
+          !isDeviceAuthUnlockedForSession()),
+      deviceAuthAvailable: isDeviceAuthSupported(),
+      deviceAuthConfigured: isDeviceAuthConfigured(),
+    };
   });
   const lastToastAlarmKeyRef = useRef<string | null>(null);
   const todosCacheRef = useRef<Record<string, Todo[]>>({});
@@ -794,18 +798,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const checkDueReminders = useCallback(async () => {
     try {
-      if (state.groups.length === 0) return;
+      // Read from the ref so this callback stays referentially stable; otherwise
+      // the polling interval below would be torn down and recreated on every
+      // todo/group change instead of running on a steady 15s cadence.
+      const { groups, selectedGroupId, todos } = stateRef.current;
+      if (groups.length === 0) return;
 
-      const allTodos = state.groups.flatMap((group) => {
-        if (group.id === state.selectedGroupId) {
-          return state.todos;
+      const allTodos = groups.flatMap((group) => {
+        if (group.id === selectedGroupId) {
+          return todos;
         }
         return todosCacheRef.current[group.id] ?? [];
       });
       const now = Date.now();
       const acks = readReminderAcks();
       let updated = false;
-      const groupNameById = new Map(state.groups.map((g) => [g.id, g.name] as const));
+      const groupNameById = new Map(groups.map((g) => [g.id, g.name] as const));
 
       const activeReminderIds = new Set<string>();
       const dueAlarms: Array<{
@@ -898,7 +906,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     } catch {
       // Ignore reminder polling errors to avoid noisy UX
     }
-  }, [state.groups, state.selectedGroupId, state.todos]);
+  }, []);
 
   useEffect(() => {
     if (!isSupabaseSyncEnabled) {
@@ -1040,24 +1048,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!state.selectedGroupId) return;
     todosCacheRef.current[state.selectedGroupId] = state.todos;
-    setState((s) => ({
-      ...s,
-      groups: sortGroupsByRecentActivity(
-        s.groups,
-        buildAllTodosSnapshot(
-          s.groups,
-          s.selectedGroupId,
-          s.todos,
-          todosCacheRef.current
-        )
-      ),
-      allTodos: buildAllTodosSnapshot(
+    setState((s) => {
+      const mergedTodos = buildAllTodosSnapshot(
         s.groups,
         s.selectedGroupId,
         s.todos,
         todosCacheRef.current
-      ),
-    }));
+      );
+      return {
+        ...s,
+        groups: sortGroupsByRecentActivity(s.groups, mergedTodos),
+        allTodos: mergedTodos,
+      };
+    });
   }, [state.selectedGroupId, state.todos]);
 
   // Warm cache so switching groups feels instant after initial load.
@@ -1158,37 +1161,62 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return () => clearInterval(interval);
   }, [state.loading, checkDueReminders]);
 
-  return (
-    <AppContext.Provider
-      value={{
-        ...state,
-        setCurrentView,
-        selectGroup,
-        startReorder,
-        setReorderMode,
-        jumpToTodo,
-        clearHighlightedTodo,
-        refreshGroups,
-        refreshTodos,
-        refreshConnections,
-        ensureAllTodosLoaded,
-        setSidebarOpen,
-        stopReminderAlarm,
-        updateSettings,
-        setShortcutHelpOpen,
-        signInWithEmail,
-        signUpWithEmail,
-        signOutSession,
-        unlockWithPasscode,
-        setDevicePasscode,
-        clearDevicePasscode: clearDevicePasscodeSetting,
-        lockApp,
-        unlockWithDeviceAuth,
-        enrollLocalDeviceAuth,
-        clearLocalDeviceAuth,
-      }}
-    >
-      {children}
-    </AppContext.Provider>
+  const contextValue = useMemo<AppContextType>(
+    () => ({
+      ...state,
+      setCurrentView,
+      selectGroup,
+      startReorder,
+      setReorderMode,
+      jumpToTodo,
+      clearHighlightedTodo,
+      refreshGroups,
+      refreshTodos,
+      refreshConnections,
+      ensureAllTodosLoaded,
+      setSidebarOpen,
+      stopReminderAlarm,
+      updateSettings,
+      setShortcutHelpOpen,
+      signInWithEmail,
+      signUpWithEmail,
+      signOutSession,
+      unlockWithPasscode,
+      setDevicePasscode,
+      clearDevicePasscode: clearDevicePasscodeSetting,
+      lockApp,
+      unlockWithDeviceAuth,
+      enrollLocalDeviceAuth,
+      clearLocalDeviceAuth,
+    }),
+    [
+      state,
+      setCurrentView,
+      selectGroup,
+      startReorder,
+      setReorderMode,
+      jumpToTodo,
+      clearHighlightedTodo,
+      refreshGroups,
+      refreshTodos,
+      refreshConnections,
+      ensureAllTodosLoaded,
+      setSidebarOpen,
+      stopReminderAlarm,
+      updateSettings,
+      setShortcutHelpOpen,
+      signInWithEmail,
+      signUpWithEmail,
+      signOutSession,
+      unlockWithPasscode,
+      setDevicePasscode,
+      clearDevicePasscodeSetting,
+      lockApp,
+      unlockWithDeviceAuth,
+      enrollLocalDeviceAuth,
+      clearLocalDeviceAuth,
+    ]
   );
+
+  return <AppContext.Provider value={contextValue}>{children}</AppContext.Provider>;
 }

@@ -1,3 +1,5 @@
+import { memo } from "react";
+
 interface GraphBoundaryOverlayProps {
   canvasWidth: number;
   canvasHeight: number;
@@ -5,7 +7,7 @@ interface GraphBoundaryOverlayProps {
   nearBoundary: { right: boolean; bottom: boolean };
 }
 
-export default function GraphBoundaryOverlay({
+function GraphBoundaryOverlay({
   canvasWidth,
   canvasHeight,
   draggingNode,
@@ -107,3 +109,5 @@ export default function GraphBoundaryOverlay({
     </div>
   );
 }
+
+export default memo(GraphBoundaryOverlay);

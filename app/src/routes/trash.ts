@@ -218,7 +218,7 @@ export function createTrashRouter(dbOverride?: DbOverride) {
   router.post("/:id/restore", async (c) => {
     try {
       const id = c.req.param("id");
-      const { db: drizzleDb } = db();
+      const { db: drizzleDb, sqlite } = db();
 
       // Find the todo
       const todo = drizzleDb
@@ -242,19 +242,50 @@ export function createTrashRouter(dbOverride?: DbOverride) {
         .where(eq(groups.id, todo.group_id))
         .get();
 
-      if (parentGroup?.deleted_at) {
-        drizzleDb
-          .update(groups)
-          .set({ deleted_at: null, updated_at: now })
-          .where(eq(groups.id, parentGroup.id))
-          .run();
-      }
+      const transaction = sqlite.transaction(() => {
+        if (parentGroup?.deleted_at) {
+          drizzleDb
+            .update(groups)
+            .set({ deleted_at: null, updated_at: now })
+            .where(eq(groups.id, parentGroup.id))
+            .run();
+        }
 
-      drizzleDb
-        .update(todos)
-        .set({ deleted_at: null, updated_at: now })
-        .where(eq(todos.id, id))
-        .run();
+        drizzleDb
+          .update(todos)
+          .set({ deleted_at: null, updated_at: now })
+          .where(eq(todos.id, id))
+          .run();
+
+        // If the restored todo's connection lost members to a permanent purge
+        // and now has fewer than the 2-item minimum, dissolve it so the todo
+        // returns as a standalone task instead of a broken 1-item connection.
+        // Connections whose other members are merely trashed keep their rows
+        // and are left intact (still recoverable).
+        const membership = drizzleDb
+          .select({ connectionId: connectionItems.connection_id })
+          .from(connectionItems)
+          .where(eq(connectionItems.todo_id, id))
+          .get();
+        if (membership) {
+          const memberCount = drizzleDb
+            .select({ count: sql<number>`COUNT(*)` })
+            .from(connectionItems)
+            .where(eq(connectionItems.connection_id, membership.connectionId))
+            .get();
+          if ((memberCount?.count ?? 0) < 2) {
+            drizzleDb
+              .delete(connectionItems)
+              .where(eq(connectionItems.connection_id, membership.connectionId))
+              .run();
+            drizzleDb
+              .delete(connections)
+              .where(eq(connections.id, membership.connectionId))
+              .run();
+          }
+        }
+      });
+      transaction();
 
       const restored = drizzleDb
         .select()

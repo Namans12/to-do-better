@@ -713,12 +713,39 @@ export default function GraphView() {
     graphLeftTopBoundary,
   ]);
 
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSaveRef = useRef<string | null>(null);
   const savePositions = useCallback(
     (pos: Record<string, NodePosition>) => {
-      if (groupId) localStorage.setItem(`graph-positions-${groupId}`, JSON.stringify(pos));
+      if (!groupId) return;
+      // Debounced so rapid position updates (height realign, adjacency snap,
+      // drag end) coalesce into a single localStorage write instead of many.
+      pendingSaveRef.current = JSON.stringify(pos);
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = setTimeout(() => {
+        saveTimerRef.current = null;
+        if (pendingSaveRef.current != null) {
+          localStorage.setItem(`graph-positions-${groupId}`, pendingSaveRef.current);
+          pendingSaveRef.current = null;
+        }
+      }, 400);
     },
     [groupId]
   );
+  useEffect(() => {
+    return () => {
+      // Flush any pending write when unmounting or switching groups so the last
+      // layout isn't lost.
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (pendingSaveRef.current != null && groupId) {
+        localStorage.setItem(`graph-positions-${groupId}`, pendingSaveRef.current);
+        pendingSaveRef.current = null;
+      }
+    };
+  }, [groupId]);
 
   /* ── Group connections ──────────────────────────── */
 

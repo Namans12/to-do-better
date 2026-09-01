@@ -7,7 +7,7 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: "autoUpdate",
-      includeAssets: ["nodes-icon.svg", "nodes-maskable.svg"],
+      includeAssets: ["favicon.png", "icon-16.png", "icon-32.png", "icon-180.png"],
       manifest: {
         name: "Nodes To-Do",
         short_name: "Nodes",
@@ -18,14 +18,19 @@ export default defineConfig({
         start_url: "/",
         icons: [
           {
-            src: "/nodes-icon.svg",
-            sizes: "any",
-            type: "image/svg+xml",
+            src: "/icon-192.png",
+            sizes: "192x192",
+            type: "image/png",
           },
           {
-            src: "/nodes-maskable.svg",
-            sizes: "any",
-            type: "image/svg+xml",
+            src: "/icon-512.png",
+            sizes: "512x512",
+            type: "image/png",
+          },
+          {
+            src: "/icon-512.png",
+            sizes: "512x512",
+            type: "image/png",
             purpose: "maskable",
           },
         ],

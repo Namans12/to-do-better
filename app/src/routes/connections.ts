@@ -317,6 +317,28 @@ export function createConnectionsRouter(dbOverride?: DbOverride) {
     return items;
   }
 
+  // Rewrites a branch connection's positions to a valid preorder traversal of
+  // its tree (honoring sibling order). addItem relies on subtree positions being
+  // contiguous, so any operation that can disturb ordering must restore it.
+  function renumberBranchByPreorder(
+    drizzleDb: ReturnType<typeof db>["db"],
+    connectionId: string
+  ) {
+    const ordered = getBranchItemsPreorder(getConnectionItems(drizzleDb, connectionId));
+    for (let position = 0; position < ordered.length; position += 1) {
+      drizzleDb
+        .update(connectionItems)
+        .set({ position })
+        .where(
+          and(
+            eq(connectionItems.connection_id, connectionId),
+            eq(connectionItems.todo_id, ordered[position]!.todo_id)
+          )
+        )
+        .run();
+    }
+  }
+
   // POST /api/connections — Create a connection with todo IDs
   router.post("/", async (c) => {
     try {
@@ -554,7 +576,7 @@ export function createConnectionsRouter(dbOverride?: DbOverride) {
       const body = await c.req.json();
       const { name, kind } = body;
 
-      const { db: drizzleDb } = db();
+      const { db: drizzleDb, sqlite } = db();
 
       // Check connection exists
       const connection = drizzleDb
@@ -604,18 +626,43 @@ export function createConnectionsRouter(dbOverride?: DbOverride) {
         );
       }
       const existingItems = getConnectionItems(drizzleDb, id);
-      if (normalizedKind === "branch") {
+      const switchingToBranch = normalizedKind === "branch";
+      let normalizedBranchItems: ReturnType<typeof normalizeBranchItems> | null = null;
+      if (switchingToBranch) {
         const branchError = validateBranchItems(existingItems);
         if (branchError) {
           return c.json({ error: branchError }, 400);
         }
+        normalizedBranchItems = normalizeBranchItems(existingItems);
       }
 
-      drizzleDb
-        .update(connections)
-        .set({ name: updatedName, kind: normalizedKind })
-        .where(eq(connections.id, id))
-        .run();
+      const updateTransaction = sqlite.transaction(() => {
+        drizzleDb
+          .update(connections)
+          .set({ name: updatedName, kind: normalizedKind })
+          .where(eq(connections.id, id))
+          .run();
+
+        if (switchingToBranch && normalizedBranchItems) {
+          // Persist the normalized parent pointers so the stored tree matches
+          // what validation and preorder math assume. Without this the rows keep
+          // parent_todo_id = NULL and removeItem/addItem misbehave.
+          for (const item of normalizedBranchItems) {
+            drizzleDb
+              .update(connectionItems)
+              .set({ parent_todo_id: item.parent_todo_id })
+              .where(
+                and(
+                  eq(connectionItems.connection_id, id),
+                  eq(connectionItems.todo_id, item.todo_id)
+                )
+              )
+              .run();
+          }
+          renumberBranchByPreorder(drizzleDb, id);
+        }
+      });
+      updateTransaction();
 
       // Return updated connection with items
       const updated = drizzleDb
@@ -1299,6 +1346,12 @@ export function createConnectionsRouter(dbOverride?: DbOverride) {
             )
             .run();
         }
+        // A flat reorder can scramble a branch tree's preorder; restore it so
+        // subtree positions stay contiguous (the requested order is preserved as
+        // sibling order via the preorder rebuild).
+        if (connection.kind === "branch") {
+          renumberBranchByPreorder(drizzleDb, connectionId);
+        }
       });
       transaction();
 
@@ -1426,17 +1479,23 @@ export function createConnectionsRouter(dbOverride?: DbOverride) {
           )
           .run();
 
-        for (let position = 0; position < remainingTodoIds.length; position += 1) {
-          drizzleDb
-            .update(connectionItems)
-            .set({ position })
-            .where(
-              and(
-                eq(connectionItems.connection_id, connectionId),
-                eq(connectionItems.todo_id, remainingTodoIds[position]!)
+        if (connection.kind === "branch") {
+          // Rebuild positions from the tree so subtree contiguity survives
+          // removal (only leaf nodes reach here).
+          renumberBranchByPreorder(drizzleDb, connectionId);
+        } else {
+          for (let position = 0; position < remainingTodoIds.length; position += 1) {
+            drizzleDb
+              .update(connectionItems)
+              .set({ position })
+              .where(
+                and(
+                  eq(connectionItems.connection_id, connectionId),
+                  eq(connectionItems.todo_id, remainingTodoIds[position]!)
+                )
               )
-            )
-            .run();
+              .run();
+          }
         }
       });
       transaction();

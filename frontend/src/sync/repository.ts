@@ -867,6 +867,25 @@ async function createGroupRemote(name: string, id: string = crypto.randomUUID())
   if (!normalizedName) {
     throw new Error("Name is required and must be a non-empty string");
   }
+  // Idempotent replay: a prior attempt may have inserted this row (by client id)
+  // before its queue entry was deleted. Treat that as success instead of failing
+  // the name-uniqueness check against the row we ourselves created.
+  {
+    const { data: existingById } = await supabase
+      .from("groups")
+      .select("id,name,position,created_at,updated_at")
+      .eq("id", id)
+      .maybeSingle();
+    if (existingById) {
+      return {
+        id,
+        name: (existingById.name as string) ?? normalizedName,
+        position: (existingById.position as number) ?? 0,
+        created_at: (existingById.created_at as string) ?? nowIso(),
+        updated_at: (existingById.updated_at as string) ?? nowIso(),
+      } satisfies Group;
+    }
+  }
   const snapshot = await getSnapshot();
   assertNoDuplicateGroupName(snapshot.groups, normalizedName);
   const { data: remoteGroups, error: remoteGroupsError } = await supabase
@@ -977,6 +996,19 @@ async function createTodoRemote(
   const normalizedTitleCompare = normalizeTodoTitleForCompare(normalizedTitle);
   if (!normalizedTitle) {
     throw new Error("Title is required and must be a non-empty string");
+  }
+  // Idempotent replay: if a previous attempt already inserted this row by client
+  // id, return it instead of failing the title-uniqueness check.
+  {
+    const { data: existingById } = await supabase
+      .from("todos")
+      .select("*")
+      .eq("id", id)
+      .maybeSingle();
+    if (existingById) {
+      const { user_id: _existingUserId, ...existingTodo } = existingById as TodoRow;
+      return existingTodo;
+    }
   }
   const snapshot = await getSnapshot();
   assertNoDuplicateTodoTitle(snapshot.todos, groupId, normalizedTitle);
@@ -1155,6 +1187,20 @@ async function createConnectionRemote(
   if (!supabase) throw new Error("Supabase sync is not configured.");
   ensureConnectionSizeAllowed(kind, todoIds.length);
   const userId = await requireUserId();
+  // Idempotent replay: if this connection was already created by a prior attempt
+  // (by client id), return it rather than failing the one-connection-per-task rule
+  // against the very items we already linked.
+  {
+    const { data: existingConnection } = await supabase
+      .from("connections")
+      .select("id")
+      .eq("id", id)
+      .is("deleted_at", null)
+      .maybeSingle();
+    if (existingConnection) {
+      return remoteBuildConnection(id);
+    }
+  }
   const existing = await Promise.all(todoIds.map((todoId) => findConnectionRowByTodoId(todoId)));
   if (existing.some(Boolean)) {
     throw new Error("A task can only belong to one connection.");
@@ -1526,6 +1572,7 @@ async function applyQueuedOperation(operation: PendingOperation) {
       await updateGroupRemote(operation.payload.id as string, operation.payload.name as string);
       return;
     case "group.delete":
+      if (await resolveConflictIfStale("groups", operation.payload.id as string, operation.payload.baseUpdatedAt as string | undefined)) return;
       await remoteGroupDelete(operation.payload.id as string);
       return;
     case "group.reorder":
@@ -1549,6 +1596,7 @@ async function applyQueuedOperation(operation: PendingOperation) {
       await toggleTodoRemote(operation.payload.id as string);
       return;
     case "todo.delete":
+      if (await resolveConflictIfStale("todos", operation.payload.id as string, operation.payload.baseUpdatedAt as string | undefined)) return;
       await deleteTodoRemote(operation.payload.id as string);
       return;
     case "todo.reorder":
@@ -1601,16 +1649,56 @@ async function applyQueuedOperation(operation: PendingOperation) {
   }
 }
 
+const MAX_OPERATION_ATTEMPTS = 5;
+
+function describeSyncError(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  try {
+    return JSON.stringify(error);
+  } catch {
+    return "Unknown error";
+  }
+}
+
 export async function flushPendingOperations() {
   if (!supabase || !activeSession || !isBrowserOnline()) return;
   if (flushPromise) return flushPromise;
   flushPromise = (async () => {
-    const operations = await readPendingOperations();
-    for (const operation of operations.sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
-      await applyQueuedOperation(operation);
-      await deletePendingOperation(operation.id);
+    const operations = (await readPendingOperations()).sort((a, b) => {
+      if (a.createdAt === b.createdAt) return a.id.localeCompare(b.id);
+      return a.createdAt.localeCompare(b.createdAt);
+    });
+    let appliedCount = 0;
+    for (const operation of operations) {
+      try {
+        await applyQueuedOperation(operation);
+        await deletePendingOperation(operation.id);
+        appliedCount += 1;
+      } catch (error) {
+        const attempts = (operation.attempts ?? 0) + 1;
+        if (attempts >= MAX_OPERATION_ATTEMPTS) {
+          // Poison operation: drop it so it can't block the rest of the queue,
+          // and leave a local trace of why the change never synced.
+          await deletePendingOperation(operation.id);
+          await mutateSnapshot((snapshot) => {
+            appendLocalActivity(snapshot, {
+              entityType: "sync",
+              entityId: operation.id,
+              action: "operation_dropped",
+              summary: `Dropped a queued ${operation.kind} change after ${attempts} failed sync attempts.`,
+              payload: { kind: operation.kind, attempts, error: describeSyncError(error) },
+            });
+          });
+          continue;
+        }
+        // Transient failure: record the attempt and stop this pass so dependent
+        // operations keep their relative order. The next flush retries from here.
+        await writePendingOperation({ ...operation, attempts });
+        break;
+      }
     }
-    if (operations.length > 0) {
+    if (appliedCount > 0) {
       await refreshRemoteSnapshot();
     }
   })().finally(() => {
@@ -1643,18 +1731,39 @@ export function subscribeToRealtime(onInvalidate: () => void) {
   if (!supabase || !activeSession) return () => {};
   let realtimeRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let realtimeRefreshPromise: Promise<void> | null = null;
+  // Set when an event arrives while a refresh is already running, so we run one
+  // more refresh afterwards. Without this, changes that land during an in-flight
+  // refetch were silently dropped and devices could stay stale until the next
+  // unrelated event.
+  let realtimeRefreshDirty = false;
+
+  const runRealtimeRefresh = () => {
+    if (realtimeRefreshPromise) {
+      realtimeRefreshDirty = true;
+      return;
+    }
+    realtimeRefreshPromise = (async () => {
+      await refreshRemoteSnapshot();
+      onInvalidate();
+    })().finally(() => {
+      realtimeRefreshPromise = null;
+      if (realtimeRefreshDirty) {
+        realtimeRefreshDirty = false;
+        runRealtimeRefresh();
+      }
+    });
+  };
 
   const scheduleRealtimeRefresh = () => {
+    if (realtimeRefreshPromise) {
+      // A refresh is mid-flight; make sure another runs once it settles.
+      realtimeRefreshDirty = true;
+      return;
+    }
     if (realtimeRefreshTimer) return;
     realtimeRefreshTimer = setTimeout(() => {
       realtimeRefreshTimer = null;
-      if (realtimeRefreshPromise) return;
-      realtimeRefreshPromise = (async () => {
-        await refreshRemoteSnapshot();
-        onInvalidate();
-      })().finally(() => {
-        realtimeRefreshPromise = null;
-      });
+      runRealtimeRefresh();
     }, REALTIME_REFRESH_DEBOUNCE_MS);
   };
 
@@ -1912,15 +2021,17 @@ export const syncedGroupsApi = {
       },
       async () => {
         const timestamp = nowIso();
-        await mutateSnapshot((snapshot) => {
-          snapshot.groups = snapshot.groups.filter((group) => group.id !== id);
-          snapshot.todos = snapshot.todos.map((todo) =>
+        const snapshot = await getSnapshot();
+        const baseUpdatedAt = snapshot.groups.find((group) => group.id === id)?.updated_at;
+        await mutateSnapshot((draft) => {
+          draft.groups = draft.groups.filter((group) => group.id !== id);
+          draft.todos = draft.todos.map((todo) =>
             todo.group_id === id ? { ...todo, deleted_at: timestamp, updated_at: timestamp } : todo
           );
         });
         await queueOperation({
           kind: "group.delete",
-          payload: { id },
+          payload: { id, baseUpdatedAt },
         });
       }
     ),
@@ -2170,6 +2281,8 @@ export const syncedTodosApi = {
       },
       async () => {
         const timestamp = nowIso();
+        const snapshot = await getSnapshot();
+        const baseUpdatedAt = snapshot.todos.find((todo) => todo.id === id)?.updated_at;
         await mutateSnapshot((draft) => {
           draft.todos = draft.todos.map((todo) =>
             todo.id === id ? { ...todo, deleted_at: timestamp, updated_at: timestamp } : todo
@@ -2183,7 +2296,7 @@ export const syncedTodosApi = {
         });
         await queueOperation({
           kind: "todo.delete",
-          payload: { id },
+          payload: { id, baseUpdatedAt },
         });
       }
     ),
@@ -2319,7 +2432,11 @@ export const syncedConnectionsApi = {
         });
         await queueOperation({
           kind: "connection.update",
-          payload: { id, data, baseUpdatedAt: current.created_at },
+          // No baseUpdatedAt: the cached connection doesn't carry updated_at, and
+          // passing created_at made resolveConflictIfStale treat almost every
+          // offline rename/kind-change as stale and silently drop it. Without a
+          // base timestamp the replay applies the change (last-write-wins).
+          payload: { id, data },
         });
         return next;
       }
@@ -2756,16 +2873,32 @@ export const syncedTrashApi = {
   },
   restoreGroup: async (groupId: string) => {
     if (!supabase) throw new Error("Supabase sync is not configured.");
+    const sb = supabase;
     const timestamp = nowIso();
-    const groupRes = await supabase
+    // Capture the cascade timestamp before clearing it: deleting a group stamps
+    // the group and the todos it trashed with the same deleted_at. Restore only
+    // those todos, so tasks the user trashed independently beforehand stay
+    // trashed instead of being resurrected.
+    const { data: groupRow, error: groupRowError } = await sb
+      .from("groups")
+      .select("deleted_at")
+      .eq("id", groupId)
+      .maybeSingle();
+    if (groupRowError) throw groupRowError;
+    const cascadeDeletedAt = groupRow?.deleted_at as string | null | undefined;
+    const groupRes = await sb
       .from("groups")
       .update({ deleted_at: null, updated_at: timestamp })
       .eq("id", groupId);
     if (groupRes.error) throw groupRes.error;
-    const todosRes = await supabase
-      .from("todos")
-      .update({ deleted_at: null, updated_at: timestamp })
-      .eq("group_id", groupId);
+    const baseTodoUpdate = () =>
+      sb
+        .from("todos")
+        .update({ deleted_at: null, updated_at: timestamp })
+        .eq("group_id", groupId);
+    const todosRes = cascadeDeletedAt
+      ? await baseTodoUpdate().eq("deleted_at", cascadeDeletedAt)
+      : await baseTodoUpdate().not("deleted_at", "is", null);
     if (todosRes.error) throw todosRes.error;
     await fetchRemoteSnapshot();
     return { message: "Group restored", restored_count: 0 };

@@ -54,7 +54,9 @@ export default function TodoList() {
   const todayDate = new Date().toISOString().slice(0, 10);
 
   const selectedGroup = groups.find((g) => g.id === selectedGroupId);
-  const activeTodos = todos.filter((t) => !t.deleted_at);
+  // Memoized so its reference is stable across renders; otherwise the useMemos
+  // below that depend on it would recompute on every render.
+  const activeTodos = useMemo(() => todos.filter((t) => !t.deleted_at), [todos]);
   const completedCount = activeTodos.filter((t) => t.is_completed).length;
 
   // Build a set of todo IDs that belong to a connection

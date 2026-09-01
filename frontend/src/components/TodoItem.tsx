@@ -1,4 +1,4 @@
-import { memo, useState, useRef, useEffect } from "react";
+import { memo, useState, useRef, useEffect, useMemo } from "react";
 import { todosApi } from "../api/client";
 import type { AppSettings, Connection, Todo } from "../types";
 import {
@@ -80,19 +80,23 @@ function TodoItem({
   const editDescRef = useRef<HTMLTextAreaElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   const todayDate = new Date().toISOString().slice(0, 10);
-  const dependencyImpact = connections.reduce(
-    (acc, connection) => {
-      if (connection.kind !== "dependency") return acc;
-      const index = connection.items.findIndex((item) => item.todo_id === todo.id);
-      if (index === -1) return acc;
-      const blocked = connection.items.slice(index + 1).filter((item) => item.is_completed !== 1);
-      if (blocked.length === 0) return acc;
-      return {
-        blockedCount: acc.blockedCount + blocked.length,
-        sampleTitle: acc.sampleTitle ?? blocked[0]?.title ?? null,
-      };
-    },
-    { blockedCount: 0, sampleTitle: null as string | null }
+  const dependencyImpact = useMemo(
+    () =>
+      connections.reduce(
+        (acc, connection) => {
+          if (connection.kind !== "dependency") return acc;
+          const index = connection.items.findIndex((item) => item.todo_id === todo.id);
+          if (index === -1) return acc;
+          const blocked = connection.items.slice(index + 1).filter((item) => item.is_completed !== 1);
+          if (blocked.length === 0) return acc;
+          return {
+            blockedCount: acc.blockedCount + blocked.length,
+            sampleTitle: acc.sampleTitle ?? blocked[0]?.title ?? null,
+          };
+        },
+        { blockedCount: 0, sampleTitle: null as string | null }
+      ),
+    [connections, todo.id]
   );
 
   useEffect(() => {

@@ -481,9 +481,10 @@ export function createTodosRouter(dbOverride?: DbOverride) {
       }
 
       const recurrenceRule = normalizeRecurrenceRule(todo.recurrence_rule);
+      const ackNow = new Date().toISOString();
       const nextReminderAt =
         todo.recurrence_enabled === 1 && recurrenceRule
-          ? computeNextOccurrence(todo.reminder_at, recurrenceRule)
+          ? computeNextOccurrence(todo.reminder_at, recurrenceRule, ackNow)
           : null;
       const updates = {
         reminder_at: nextReminderAt,
@@ -560,7 +561,7 @@ export function createTodosRouter(dbOverride?: DbOverride) {
       const normalizedRule = normalizeRecurrenceRule(todo.recurrence_rule);
       if (newStatus === 1 && todo.recurrence_enabled === 1 && normalizedRule) {
         const anchor = todo.next_occurrence_at ?? todo.reminder_at ?? now;
-        const nextOccurrenceAt = computeNextOccurrence(anchor, normalizedRule);
+        const nextOccurrenceAt = computeNextOccurrence(anchor, normalizedRule, now);
         if (nextOccurrenceAt) {
           const maxPosResult = drizzleDb
             .select({ maxPos: sql<number>`COALESCE(MAX(${todos.position}), -1)` })

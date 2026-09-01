@@ -202,3 +202,29 @@ for select using (auth.uid() = user_id);
 drop policy if exists "activity_logs_insert_own" on public.activity_logs;
 create policy "activity_logs_insert_own" on public.activity_logs
 for insert with check (auth.uid() = user_id);
+
+-- GraphPlan node layout, synced per (user, group). Cosmetic, low-stakes data:
+-- updated_at is written by the client to drive last-write-wins (no touch
+-- trigger here on purpose), and the whole layout is one small JSONB blob.
+create table if not exists public.graph_layouts (
+  user_id uuid not null references auth.users(id) on delete cascade,
+  group_id text not null references public.groups(id) on delete cascade,
+  positions jsonb not null default '{}'::jsonb,
+  updated_at timestamptz not null default timezone('utc', now()),
+  primary key (user_id, group_id)
+);
+
+alter table public.graph_layouts enable row level security;
+
+drop policy if exists "graph_layouts_select_own" on public.graph_layouts;
+create policy "graph_layouts_select_own" on public.graph_layouts
+for select using (auth.uid() = user_id);
+drop policy if exists "graph_layouts_insert_own" on public.graph_layouts;
+create policy "graph_layouts_insert_own" on public.graph_layouts
+for insert with check (auth.uid() = user_id);
+drop policy if exists "graph_layouts_update_own" on public.graph_layouts;
+create policy "graph_layouts_update_own" on public.graph_layouts
+for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
+drop policy if exists "graph_layouts_delete_own" on public.graph_layouts;
+create policy "graph_layouts_delete_own" on public.graph_layouts
+for delete using (auth.uid() = user_id);

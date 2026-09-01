@@ -13,22 +13,50 @@ export function normalizeRecurrenceRule(value: unknown): RecurrenceRule | null |
   return undefined;
 }
 
+// Advance one period using UTC math so reminders don't drift across DST
+// boundaries, and clamp monthly steps to the last valid day of the target
+// month (e.g. Jan 31 + 1 month → Feb 28/29, not Mar 2/3).
+function advanceOnePeriod(date: Date, rule: RecurrenceRule): Date {
+  const next = new Date(date.getTime());
+  if (rule === "daily") {
+    next.setUTCDate(next.getUTCDate() + 1);
+  } else if (rule === "weekly") {
+    next.setUTCDate(next.getUTCDate() + 7);
+  } else {
+    const day = next.getUTCDate();
+    next.setUTCDate(1);
+    next.setUTCMonth(next.getUTCMonth() + 1);
+    const lastDayOfMonth = new Date(
+      Date.UTC(next.getUTCFullYear(), next.getUTCMonth() + 1, 0)
+    ).getUTCDate();
+    next.setUTCDate(Math.min(day, lastDayOfMonth));
+  }
+  return next;
+}
+
 export function computeNextOccurrence(
   currentIso: string,
-  rule: RecurrenceRule
+  rule: RecurrenceRule,
+  notBeforeIso?: string
 ): string | null {
   const current = new Date(currentIso);
   if (Number.isNaN(current.getTime())) {
     return null;
   }
 
-  const next = new Date(current);
-  if (rule === "daily") {
-    next.setDate(next.getDate() + 1);
-  } else if (rule === "weekly") {
-    next.setDate(next.getDate() + 7);
-  } else {
-    next.setMonth(next.getMonth() + 1);
+  let next = advanceOnePeriod(current, rule);
+
+  // When a reminder is overdue, advance repeatedly until it lands strictly in
+  // the future instead of leaving it in the past where it would re-fire.
+  if (notBeforeIso) {
+    const bound = new Date(notBeforeIso);
+    if (!Number.isNaN(bound.getTime())) {
+      let guard = 0;
+      while (next.getTime() <= bound.getTime() && guard < 10_000) {
+        next = advanceOnePeriod(next, rule);
+        guard += 1;
+      }
+    }
   }
 
   return next.toISOString();

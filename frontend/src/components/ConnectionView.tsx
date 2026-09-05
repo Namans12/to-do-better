@@ -581,7 +581,7 @@ function ConnectionCard({
                           )}
                           <button
                             onClick={() => onRemoveItem(item.todo_id)}
-                            className="ml-auto p-1 rounded hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors opacity-0 group-hover:opacity-100"
+                            className="ml-auto p-1 rounded hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors opacity-100 lg:opacity-0 lg:group-hover:opacity-100"
                             title="Remove from connection"
                           >
                             <X size={12} className="text-slate-400 hover:text-red-500" />
@@ -705,7 +705,7 @@ function ConnectionCard({
                         )}
                         <button
                           onClick={() => onRemoveItem(item.todo_id)}
-                          className="ml-auto p-1 rounded hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors opacity-0 group-hover:opacity-100"
+                          className="ml-auto p-1 rounded hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors opacity-100 lg:opacity-0 lg:group-hover:opacity-100"
                           title="Remove from connection"
                         >
                           <X size={12} className="text-slate-400 hover:text-red-500" />

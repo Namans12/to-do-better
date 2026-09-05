@@ -44,6 +44,7 @@ interface DragState {
   startY: number;
   currentX: number;
   currentY: number;
+  pointerType: string;
 }
 
 interface SelectedConnectionEdge {
@@ -79,6 +80,26 @@ const FULLSCREEN_BORDER_DOWN_SHIFT = GRID;
 const SNAP_PX = 12;
 const PORT_CONNECT_THRESHOLD = 8;
 const PORT_CONNECT_THRESHOLD_MAX = 24;
+// Mouse gets a precise ~8-16 screen-px hit radius (PORT_CONNECT_THRESHOLD*
+// zoomScale). A finger is much wider than a cursor and the same radius made
+// touch connects miss constantly — touch/pen get a bigger content-space
+// threshold, targeting a ~19-48 screen-px radius across the zoom range
+// instead, closer to the platform-recommended ~44px touch target.
+const TOUCH_PORT_CONNECT_SCREEN_PX = 24;
+const PORT_CONNECT_THRESHOLD_MAX_TOUCH = 48;
+const isCoarsePointerType = (pointerType?: string) => pointerType === "touch" || pointerType === "pen";
+const getPortConnectThreshold = (pointerType: string | undefined, zoom: number) => {
+  if (isCoarsePointerType(pointerType)) {
+    return Math.min(
+      PORT_CONNECT_THRESHOLD_MAX_TOUCH,
+      Math.max(PORT_CONNECT_THRESHOLD_MAX, TOUCH_PORT_CONNECT_SCREEN_PX / Math.max(zoom, 0.45))
+    );
+  }
+  return Math.min(
+    PORT_CONNECT_THRESHOLD_MAX,
+    Math.max(PORT_CONNECT_THRESHOLD, PORT_CONNECT_THRESHOLD / Math.max(zoom, 0.45))
+  );
+};
 const PORT_SIDES: PortSide[] = ["left", "right", "top", "bottom"];
 const OVERLAP_EPS = 0.1;
 const LEFT_TOP_BOUNDARY = 20;
@@ -508,7 +529,13 @@ export default function GraphView() {
   const [hoverTarget, setHoverTarget] = useState<string | null>(null);
   const [, setHoverPort] = useState<{ todoId: string; side: PortSide } | null>(null);
   const [loading, setLoading] = useState(true);
-  const [showPanel, setShowPanel] = useState(true);
+  // The legend permanently covers a meaningful chunk of a phone/tablet
+  // screen when it's on by default — collapse it there (still one tap away
+  // via the toolbar's eye toggle), matching the app's `lg` desktop-chrome
+  // breakpoint used for the sidebar/mobile-header split.
+  const [showPanel, setShowPanel] = useState(
+    () => typeof window !== "undefined" && window.matchMedia("(min-width: 1024px)").matches
+  );
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isCutMode, setIsCutMode] = useState(false);
   const [hoverEdgeKey, setHoverEdgeKey] = useState<string | null>(null);
@@ -529,6 +556,15 @@ export default function GraphView() {
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressTargetRef = useRef<string | null>(null);
   const dragStartPositionRef = useRef<NodePosition | null>(null);
+  const dragPointerTypeRef = useRef<string>("mouse");
+  // Mirrors the latest native pointermove clientX/Y synchronously (unlike
+  // connectDrag.currentX/Y, which only updates once the rAF-coalesced move
+  // below actually runs). A pointerup can legitimately fire before that
+  // queued frame executes — the browser dispatches pointer events on its own
+  // schedule, not tied to rAF — so computing the release target from stale
+  // React state could miss a connect the user visually completed. This ref
+  // is what onPointerUp reads instead.
+  const lastPointerClientRef = useRef({ x: 0, y: 0 });
   const graphCreateLockRef = useRef<string | null>(null);
   const [zoomScale, setZoomScale] = useState(1);
   const previousNodeHeightsRef = useRef<Map<string, number> | null>(null);
@@ -1200,12 +1236,20 @@ export default function GraphView() {
   const movingOverlapArea = useCallback(
     (pos: Record<string, NodePosition>, movingIds: Set<string>) => {
       let total = 0;
+      // Cheap AABB-proximity pre-filter: a node further than this from the
+      // moving node can't possibly overlap it, so skip the (still fast, but
+      // this runs for every other node on every drag frame) intersection
+      // math for anything clearly out of range.
+      const PROXIMITY_MARGIN = NODE_W + 400;
       for (const id of movingIds) {
         const a = pos[id];
         if (!a) continue;
         for (const otherId of todoIds) {
           if (id === otherId || movingIds.has(otherId)) continue;
-          total += overlapArea(id, otherId, a, pos[otherId]);
+          const b = pos[otherId];
+          if (!b) continue;
+          if (Math.abs(b.x - a.x) > PROXIMITY_MARGIN || Math.abs(b.y - a.y) > PROXIMITY_MARGIN) continue;
+          total += overlapArea(id, otherId, a, b);
         }
       }
       return total;
@@ -1236,6 +1280,7 @@ export default function GraphView() {
   };
 
   const edgePortMap = useMemo(() => {
+    const isDragging = Boolean(draggingNode);
     const map = new Map<
       string,
       {
@@ -1423,28 +1468,35 @@ export default function GraphView() {
             return acc;
           }, 0);
 
-          const crossingPenalty = assignedCurves.reduce((acc, s) => {
-            const sharesEndpoint =
-              s.fromId === edge.fromId ||
-              s.fromId === edge.toId ||
-              s.toId === edge.fromId ||
-              s.toId === edge.toId;
-            if (sharesEndpoint) return acc;
-            let hasCross = false;
-            for (let i = 0; i < points.length - 1 && !hasCross; i++) {
-              const a = points[i]!;
-              const b = points[i + 1]!;
-              for (let j = 0; j < s.points.length - 1; j++) {
-                const c = s.points[j]!;
-                const d = s.points[j + 1]!;
-                if (segmentsIntersect(a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y)) {
-                  hasCross = true;
-                  break;
+          // Crossing checks are O(assigned edges × sample points²) — the single
+          // heaviest term in this scorer. While a node is actively being
+          // dragged this memo reruns on every animation frame, so skip the
+          // crossing pass during drag (obstaclePenalty still keeps edges out
+          // of node bodies) and let it settle back in once the drag ends.
+          const crossingPenalty = isDragging
+            ? 0
+            : assignedCurves.reduce((acc, s) => {
+                const sharesEndpoint =
+                  s.fromId === edge.fromId ||
+                  s.fromId === edge.toId ||
+                  s.toId === edge.fromId ||
+                  s.toId === edge.toId;
+                if (sharesEndpoint) return acc;
+                let hasCross = false;
+                for (let i = 0; i < points.length - 1 && !hasCross; i++) {
+                  const a = points[i]!;
+                  const b = points[i + 1]!;
+                  for (let j = 0; j < s.points.length - 1; j++) {
+                    const c = s.points[j]!;
+                    const d = s.points[j + 1]!;
+                    if (segmentsIntersect(a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y)) {
+                      hasCross = true;
+                      break;
+                    }
+                  }
                 }
-              }
-            }
-            return acc + (hasCross ? 1 : 0);
-          }, 0);
+                return acc + (hasCross ? 1 : 0);
+              }, 0);
           const score =
             dist +
             obstaclePenalty * 20000 +  // never route through a node body
@@ -1527,7 +1579,7 @@ export default function GraphView() {
     }
 
     return map;
-  }, [groupEdges, positions, todos]);
+  }, [groupEdges, positions, todos, draggingNode]);
 
   const portFillByKey = useMemo(() => {
     const map = new Map<string, string>();
@@ -1700,6 +1752,7 @@ export default function GraphView() {
     if (!p) return;
     userMovedSinceLoadRef.current = true;
     dragStartPositionRef.current = { x: p.x, y: p.y };
+    dragPointerTypeRef.current = e.pointerType;
     const rect = canvasRef.current?.getBoundingClientRect();
     const scrollLeft = canvasRef.current?.scrollLeft ?? 0;
     const scrollTop = canvasRef.current?.scrollTop ?? 0;
@@ -1737,6 +1790,14 @@ export default function GraphView() {
   ) => {
     e.preventDefault();
     e.stopPropagation();
+    if ("pointerId" in e) {
+      // Matches onNodeDown — without explicit capture a finger dragging off
+      // the small port hit-target can lose the gesture on some Android
+      // WebViews (touch normally gets implicit capture, but pen/some
+      // browsers don't reliably provide it).
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    }
+    lastPointerClientRef.current = { x: e.clientX, y: e.clientY };
     setConnectDrag({
       fromTodoId: todoId,
       fromPortSide: side,
@@ -1744,6 +1805,7 @@ export default function GraphView() {
       startY: e.clientY,
       currentX: e.clientX,
       currentY: e.clientY,
+      pointerType: e.pointerType,
     });
   };
 
@@ -1784,16 +1846,13 @@ export default function GraphView() {
   };
 
   const findPortOverlapTarget = useCallback(
-    (pointerClientX: number, pointerClientY: number, sourceTodoId: string) => {
+    (pointerClientX: number, pointerClientY: number, sourceTodoId: string, pointerType?: string) => {
       const rect = canvasRef.current?.getBoundingClientRect();
       const scrollLeft = canvasRef.current?.scrollLeft ?? 0;
       const scrollTop = canvasRef.current?.scrollTop ?? 0;
       const pointerX = (pointerClientX - (rect?.left ?? 0) + scrollLeft) / zoomScale;
       const pointerY = (pointerClientY - (rect?.top ?? 0) + scrollTop) / zoomScale;
-      const connectThreshold = Math.min(
-        PORT_CONNECT_THRESHOLD_MAX,
-        Math.max(PORT_CONNECT_THRESHOLD, PORT_CONNECT_THRESHOLD / Math.max(zoomScale, 0.45))
-      );
+      const connectThreshold = getPortConnectThreshold(pointerType, zoomScale);
 
       let bestTodoId: string | null = null;
       let bestDist = Number.POSITIVE_INFINITY;
@@ -1818,7 +1877,7 @@ export default function GraphView() {
 
   /* ── Global pointer handlers ────────────────────── */
 
-  const onPointerMove = useCallback(
+  const processPointerMove = useCallback(
     (e: PointerEvent) => {
     if (draggingNode) {
       const rect = canvasRef.current?.getBoundingClientRect();
@@ -1869,7 +1928,7 @@ export default function GraphView() {
             : prev
         );
         setHoverTarget(
-          findPortOverlapTarget(e.clientX, e.clientY, connectDrag.fromTodoId)
+          findPortOverlapTarget(e.clientX, e.clientY, connectDrag.fromTodoId, connectDrag.pointerType)
         );
       }
     },
@@ -1889,7 +1948,34 @@ export default function GraphView() {
     ]
   );
 
+  // The browser can deliver pointermove faster than we paint; running the
+  // full drag/connect-hover logic (which touches edgePortMap's routing
+  // recompute) on every single event causes visible jank on lower-powered
+  // devices. Coalesce to at most one processed move per animation frame,
+  // always using the latest pointer position.
+  const pendingPointerMoveRef = useRef<PointerEvent | null>(null);
+  const pointerMoveRafRef = useRef<number | null>(null);
+  const onPointerMove = useCallback(
+    (e: PointerEvent) => {
+      lastPointerClientRef.current = { x: e.clientX, y: e.clientY };
+      pendingPointerMoveRef.current = e;
+      if (pointerMoveRafRef.current !== null) return;
+      pointerMoveRafRef.current = requestAnimationFrame(() => {
+        pointerMoveRafRef.current = null;
+        const pending = pendingPointerMoveRef.current;
+        pendingPointerMoveRef.current = null;
+        if (pending) processPointerMove(pending);
+      });
+    },
+    [processPointerMove]
+  );
+
   const onPointerUp = useCallback(() => {
+    if (pointerMoveRafRef.current !== null) {
+      cancelAnimationFrame(pointerMoveRafRef.current);
+      pointerMoveRafRef.current = null;
+    }
+    pendingPointerMoveRef.current = null;
     clearLongPress();
     if (draggingNode) {
       const moved = draggingNode;
@@ -1902,10 +1988,7 @@ export default function GraphView() {
         !!endPosition &&
         (startPosition.x !== endPosition.x || startPosition.y !== endPosition.y);
 
-      const connectThreshold = Math.min(
-        PORT_CONNECT_THRESHOLD_MAX,
-        Math.max(PORT_CONNECT_THRESHOLD, PORT_CONNECT_THRESHOLD / Math.max(zoomScale, 0.45))
-      );
+      const connectThreshold = getPortConnectThreshold(dragPointerTypeRef.current, zoomScale);
       let portTouchFrom: string | null = null;
       let portTouchTo: string | null = null;
       let portTouchBestDist = Number.POSITIVE_INFINITY;
@@ -1946,13 +2029,16 @@ export default function GraphView() {
       }
     }
     if (connectDrag) {
-      const releaseTarget =
-        hoverTarget ??
-        findPortOverlapTarget(
-          connectDrag.currentX,
-          connectDrag.currentY,
-          connectDrag.fromTodoId
-        );
+      // Always resolve against the freshest known pointer position (the
+      // ref), not connectDrag.currentX/Y or hoverTarget — both are only as
+      // current as the last *processed* (rAF-coalesced) move, and a release
+      // can land before that frame runs.
+      const releaseTarget = findPortOverlapTarget(
+        lastPointerClientRef.current.x,
+        lastPointerClientRef.current.y,
+        connectDrag.fromTodoId,
+        connectDrag.pointerType
+      );
       if (releaseTarget) {
         createConnection(connectDrag.fromTodoId, releaseTarget);
       }
@@ -1965,7 +2051,6 @@ export default function GraphView() {
     connectDrag,
     positions,
     savePositions,
-    hoverTarget,
     findPortOverlapTarget,
     getFusedComponent,
     getNodeHeightForId,
@@ -1982,6 +2067,11 @@ export default function GraphView() {
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pointercancel", onPointerUp);
+      if (pointerMoveRafRef.current !== null) {
+        cancelAnimationFrame(pointerMoveRafRef.current);
+        pointerMoveRafRef.current = null;
+      }
+      pendingPointerMoveRef.current = null;
     };
   }, [onPointerMove, onPointerUp]);
 
@@ -2034,6 +2124,39 @@ export default function GraphView() {
       prev.w !== nextW || prev.h !== nextH ? { w: nextW, h: nextH } : prev
     );
   }, [positions, isFullscreen, draggingNode, getNodeHeightForId]);
+
+  // The non-fullscreen canvas height used to be a hardcoded `calc(100vh -
+  // 210px)` guess that didn't account for the mobile-only header App.tsx adds
+  // below the `lg` breakpoint, so on phones the canvas could be taller than
+  // the space actually available and get clipped or force page scroll.
+  // Measure the real gap instead: viewport height minus wherever this
+  // element actually starts. window.visualViewport tracks mobile Safari's
+  // dynamic toolbar so the canvas doesn't jump as it shows/hides.
+  const [measuredCanvasHeight, setMeasuredCanvasHeight] = useState<number | null>(null);
+  useEffect(() => {
+    if (isFullscreen) return;
+    const el = graphRef.current;
+    if (!el) return;
+
+    const recompute = () => {
+      const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
+      const top = el.getBoundingClientRect().top;
+      const bottomPadding = 16;
+      const available = viewportHeight - top - bottomPadding;
+      setMeasuredCanvasHeight(Math.max(320, Math.round(available)));
+    };
+
+    recompute();
+    window.addEventListener("resize", recompute);
+    window.visualViewport?.addEventListener("resize", recompute);
+    const observer = new ResizeObserver(recompute);
+    observer.observe(el);
+    return () => {
+      window.removeEventListener("resize", recompute);
+      window.visualViewport?.removeEventListener("resize", recompute);
+      observer.disconnect();
+    };
+  }, [isFullscreen, groupId, groups.length, todos.length]);
 
   /* ── Create connection ──────────────────────────── */
 
@@ -2649,9 +2772,11 @@ export default function GraphView() {
             className="relative rounded-2xl overflow-auto no-scrollbar border border-slate-200 dark:border-slate-800"
             style={{
               width: "100%",
-              minHeight: isFullscreen ? 0 : 520,
+              minHeight: isFullscreen ? 0 : 320,
               height: isFullscreen
                 ? `calc(100vh - ${40 + FULLSCREEN_BORDER_DOWN_SHIFT}px)`
+                : measuredCanvasHeight != null
+                ? `${measuredCanvasHeight}px`
                 : "calc(100vh - 210px)",
               background:
                 "radial-gradient(circle at 1px 1px, rgba(148,163,184,0.12) 1px, transparent 0)",

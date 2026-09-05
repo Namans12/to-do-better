@@ -160,7 +160,7 @@ function ConnectionInline({
           <div className="flex items-center gap-0.5 flex-shrink-0">
             <button
               onClick={handleDeleteChain}
-              className="p-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors opacity-0 group-hover/conn:opacity-100"
+              className="p-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors opacity-100 lg:opacity-0 lg:group-hover/conn:opacity-100"
               title="Delete connection"
             >
               <Trash2 size={13} className="text-slate-400 hover:text-red-500" />
@@ -302,7 +302,7 @@ function ConnectionInline({
                           )}
                           <button
                             onClick={() => handleRemoveItem(item.todo_id)}
-                            className="ml-auto p-1 rounded hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors opacity-0 group-hover/conn:opacity-100"
+                            className="ml-auto p-1 rounded hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors opacity-100 lg:opacity-0 lg:group-hover/conn:opacity-100"
                             title="Remove from connection"
                           >
                             <X size={12} className="text-slate-400 hover:text-red-500" />

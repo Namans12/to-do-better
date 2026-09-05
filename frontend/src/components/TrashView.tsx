@@ -274,7 +274,7 @@ export default function TrashView() {
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1 opacity-0 group-hover/trash:opacity-100 transition-opacity">
+                    <div className="flex items-center gap-1 opacity-100 lg:opacity-0 lg:group-hover/trash:opacity-100 transition-opacity">
                       <button
                         onClick={() => handleRestore(item.id)}
                         className="p-2 rounded-lg hover:bg-indigo-50 dark:hover:bg-indigo-500/10 transition-colors"

@@ -6,6 +6,7 @@ import path from "path";
 import { getDb } from "../db/connection.js";
 import { connectionItems, connections, groups, todos } from "../db/schema.js";
 import { logActivity } from "../lib/activity.js";
+import { MAX_CONNECTION_ITEMS, validateBranchItems } from "./connections.js";
 
 type DbOverride = ReturnType<typeof getDb>;
 
@@ -32,7 +33,12 @@ interface TemplateFilePayload {
     connections: Array<{
       name: string | null;
       kind: string;
-      todo_original_ids: string[];
+      // Preorder-ordered items with parent linkage preserved so branch trees
+      // survive a snapshot/apply round-trip (see docs/typescript-audit note on
+      // the template branch-connection bug). Older template files saved before
+      // this field existed won't carry it — POST /:id/apply skips connections
+      // without a usable `items` array rather than crashing.
+      items: Array<{ original_id: string; parent_original_id: string | null }>;
     }>;
   };
 }
@@ -158,19 +164,38 @@ export function createTemplatesRouter(dbOverride?: DbOverride) {
           .all()
       : [];
 
-    const itemsByConnectionId = new Map<string, string[]>();
+    const itemsByConnectionId = new Map<
+      string,
+      Array<{ todo_id: string; parent_todo_id: string | null }>
+    >();
     for (const connection of templateConnections) {
-      const ids = drizzleDb
-        .select({ todo_id: connectionItems.todo_id })
+      const rows = drizzleDb
+        .select({
+          todo_id: connectionItems.todo_id,
+          parent_todo_id: connectionItems.parent_todo_id,
+          position: connectionItems.position,
+        })
         .from(connectionItems)
         .where(eq(connectionItems.connection_id, connection.id))
         .orderBy(asc(connectionItems.position))
         .all()
-        .map((row) => row.todo_id)
-        .filter((todoId) => todoIds.includes(todoId));
-      if (ids.length >= 2) {
-        itemsByConnectionId.set(connection.id, ids);
+        .filter((row) => todoIds.includes(row.todo_id));
+
+      if (rows.length < 2) continue;
+
+      // If this group's todos are only part of a branch tree (e.g. the root
+      // lives outside this group), the filtered rows may reference a parent
+      // that got dropped — validate before saving so we never snapshot a
+      // broken tree, rather than discovering it on apply.
+      if (connection.kind === "branch") {
+        const branchError = validateBranchItems(rows);
+        if (branchError) continue;
       }
+
+      itemsByConnectionId.set(
+        connection.id,
+        rows.map((row) => ({ todo_id: row.todo_id, parent_todo_id: row.parent_todo_id }))
+      );
     }
 
     const createdAt = new Date().toISOString();
@@ -200,7 +225,10 @@ export function createTemplatesRouter(dbOverride?: DbOverride) {
           .map((connection) => ({
             name: connection.name,
             kind: connection.kind,
-            todo_original_ids: itemsByConnectionId.get(connection.id)!,
+            items: itemsByConnectionId.get(connection.id)!.map((item) => ({
+              original_id: item.todo_id,
+              parent_original_id: item.parent_todo_id,
+            })),
           })),
       },
     };
@@ -255,6 +283,7 @@ export function createTemplatesRouter(dbOverride?: DbOverride) {
 
     const now = new Date().toISOString();
     const idMap = new Map<string, string>();
+    let appliedConnectionCount = 0;
 
     const transaction = sqlite.transaction(() => {
       const maxPosResult = drizzleDb
@@ -291,10 +320,39 @@ export function createTemplatesRouter(dbOverride?: DbOverride) {
       }
 
       for (const connection of payload.snapshot.connections) {
-        const todoIds = connection.todo_original_ids
-          .map((id) => idMap.get(id))
-          .filter((id): id is string => !!id);
-        if (todoIds.length < 2) continue;
+        const rawItems = Array.isArray(connection.items) ? connection.items : [];
+        if (rawItems.length === 0) {
+          // Template file predates parent-linkage capture (or is malformed) —
+          // skip rather than reconstruct a flat, tree-broken "branch" connection.
+          console.warn(
+            `[templates] Skipping connection with no usable items on apply (template ${payload.id})`
+          );
+          continue;
+        }
+
+        const remapped = rawItems
+          .map((item) => {
+            const newTodoId = idMap.get(item.original_id);
+            if (!newTodoId) return null;
+            return {
+              todo_id: newTodoId,
+              parent_todo_id: item.parent_original_id ? idMap.get(item.parent_original_id) ?? null : null,
+            };
+          })
+          .filter((item): item is { todo_id: string; parent_todo_id: string | null } => item !== null);
+
+        if (remapped.length < 2 || remapped.length > MAX_CONNECTION_ITEMS) continue;
+
+        const positioned = remapped.map((item, index) => ({ ...item, position: index }));
+
+        if (connection.kind === "branch") {
+          const branchError = validateBranchItems(positioned);
+          if (branchError) {
+            console.warn(`[templates] Skipping branch connection on apply: ${branchError}`);
+            continue;
+          }
+        }
+
         const connectionId = uuidv4();
         drizzleDb
           .insert(connections)
@@ -305,17 +363,19 @@ export function createTemplatesRouter(dbOverride?: DbOverride) {
             created_at: now,
           })
           .run();
-        todoIds.forEach((todoId, index) => {
+        for (const item of positioned) {
           drizzleDb
             .insert(connectionItems)
             .values({
               id: uuidv4(),
               connection_id: connectionId,
-              todo_id: todoId,
-              position: index,
+              todo_id: item.todo_id,
+              parent_todo_id: item.parent_todo_id,
+              position: item.position,
             })
             .run();
-        });
+        }
+        appliedConnectionCount += 1;
       }
     });
     transaction();
@@ -328,7 +388,7 @@ export function createTemplatesRouter(dbOverride?: DbOverride) {
       payload: {
         group_id: targetGroupId,
         todos: payload.snapshot.todos.length,
-        connections: payload.snapshot.connections.length,
+        connections: appliedConnectionCount,
       },
     });
 
@@ -337,7 +397,7 @@ export function createTemplatesRouter(dbOverride?: DbOverride) {
         group_id: targetGroupId,
         template_id: templateId,
         created_todo_count: payload.snapshot.todos.length,
-        created_connection_count: payload.snapshot.connections.length,
+        created_connection_count: appliedConnectionCount,
       },
     });
   });

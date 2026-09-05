@@ -45,8 +45,8 @@ export default function PasscodeLockScreen() {
   }, [deviceAuthAvailable, deviceAuthConfigured]);
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
-      <div className="mx-auto flex min-h-screen max-w-xl items-center justify-center px-6">
+    <div className="h-screen overflow-y-auto bg-slate-950 text-slate-100">
+      <div className="mx-auto flex min-h-full max-w-xl items-center justify-center px-6 py-10">
         <div className="w-full rounded-[2rem] border border-slate-800 bg-slate-900/85 p-8 shadow-2xl">
           <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-indigo-500/15 text-indigo-300">
             <LockKeyhole size={22} />

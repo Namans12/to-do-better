@@ -261,7 +261,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       currentView: "todos",
       reorderMode: false,
       loading: true,
-      sidebarOpen: true,
+      // Below `lg` the sidebar renders as a full-screen drawer overlay
+      // (App.tsx), so defaulting it open there blocked the entire app behind
+      // it on first load on phones/tablets. Match the same breakpoint the
+      // rest of the shell uses for "mobile-ish" behavior.
+      sidebarOpen:
+        typeof window === "undefined" || window.matchMedia("(min-width: 1024px)").matches,
       activeReminderAlarm: null,
       settings: initialSettings,
       shortcutHelpOpen: false,

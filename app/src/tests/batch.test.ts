@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import { createTestContext } from "./helpers.js";
-import { groups, todos } from "../db/schema.js";
+import { groups, todos, connections, connectionItems } from "../db/schema.js";
 import { eq } from "drizzle-orm";
 import { v4 as uuidv4 } from "uuid";
 
@@ -19,6 +19,8 @@ describe("Batch Operations API", () => {
 
   beforeEach(async () => {
     // Clear tables before each test for isolation
+    ctx.db.delete(connectionItems).run();
+    ctx.db.delete(connections).run();
     ctx.db.delete(todos).run();
     ctx.db.delete(groups).run();
 
@@ -644,6 +646,113 @@ describe("Batch Operations API", () => {
 
       expect(todo1?.updated_at).toBe(todo2?.updated_at);
       expect(todo2?.updated_at).toBe(todo3?.updated_at);
+    });
+  });
+
+  // ─── Dependency blocking, recurrence, and activity logging ──
+
+  describe("Batch complete parity with the single-todo endpoint", () => {
+    it("should skip a todo blocked by an incomplete dependency predecessor", async () => {
+      const { body: bodyA } = await createTodo(testGroupId, "Blocker task");
+      const { body: bodyB } = await createTodo(testGroupId, "Blocked task");
+
+      await ctx.app.request("/api/connections", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ todoIds: [bodyA.data.id, bodyB.data.id], kind: "dependency" }),
+      });
+
+      const res = await ctx.app.request("/api/todos/batch/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: [bodyB.data.id] }),
+      });
+
+      expect(res.status).toBe(200);
+      const result = await res.json();
+      expect(result.data.affected).toBe(0);
+      expect(result.data.skipped).toContain(bodyB.data.id);
+
+      const todoB = ctx.db.select().from(todos).where(eq(todos.id, bodyB.data.id)).get();
+      expect(todoB?.is_completed).toBe(0);
+    });
+
+    it("should spawn recurrence clones with distinct positions for same-group todos completed together", async () => {
+      const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+      const res1 = await ctx.app.request(`/api/groups/${testGroupId}/todos`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Recurring 1", reminder_at: future, recurrence_rule: "daily" }),
+      });
+      const body1 = await res1.json();
+      const res2 = await ctx.app.request(`/api/groups/${testGroupId}/todos`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Recurring 2", reminder_at: future, recurrence_rule: "weekly" }),
+      });
+      const body2 = await res2.json();
+
+      const res = await ctx.app.request("/api/todos/batch/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: [body1.data.id, body2.data.id] }),
+      });
+
+      expect(res.status).toBe(200);
+      const result = await res.json();
+      expect(result.data.affected).toBe(2);
+
+      const groupTodosRes = await ctx.app.request(`/api/groups/${testGroupId}/todos`);
+      const groupTodosBody = await groupTodosRes.json();
+      // Original 2 todos plus a next-occurrence clone for each.
+      expect(groupTodosBody.data).toHaveLength(4);
+
+      const clone1 = groupTodosBody.data.find(
+        (t: any) => t.title === "Recurring 1" && t.id !== body1.data.id
+      );
+      const clone2 = groupTodosBody.data.find(
+        (t: any) => t.title === "Recurring 2" && t.id !== body2.data.id
+      );
+      expect(clone1).toBeTruthy();
+      expect(clone2).toBeTruthy();
+      expect(clone1.is_completed).toBe(0);
+      expect(clone2.is_completed).toBe(0);
+      // A shared batch-wide position counter would collide these.
+      expect(clone1.position).not.toBe(clone2.position);
+    });
+
+    it("should log an activity entry per todo for complete, delete, and move", async () => {
+      const { body: bodyComplete } = await createTodo(testGroupId, "Complete me");
+      const { body: bodyDelete } = await createTodo(testGroupId, "Delete me");
+      const { body: bodyMove } = await createTodo(testGroupId, "Move me");
+
+      await ctx.app.request("/api/todos/batch/complete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: [bodyComplete.data.id] }),
+      });
+      await ctx.app.request("/api/todos/batch/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: [bodyDelete.data.id] }),
+      });
+      await ctx.app.request("/api/todos/batch/move", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: [bodyMove.data.id], targetGroupId: testGroupId2 }),
+      });
+
+      const completeHistoryRes = await ctx.app.request(`/api/activity/todo/${bodyComplete.data.id}`);
+      const completeHistoryBody = await completeHistoryRes.json();
+      expect(completeHistoryBody.data.some((entry: any) => entry.action === "completed")).toBe(true);
+
+      const deleteHistoryRes = await ctx.app.request(`/api/activity/todo/${bodyDelete.data.id}`);
+      const deleteHistoryBody = await deleteHistoryRes.json();
+      expect(deleteHistoryBody.data.some((entry: any) => entry.action === "deleted")).toBe(true);
+
+      const moveHistoryRes = await ctx.app.request(`/api/activity/todo/${bodyMove.data.id}`);
+      const moveHistoryBody = await moveHistoryRes.json();
+      expect(moveHistoryBody.data.some((entry: any) => entry.action === "moved")).toBe(true);
     });
   });
 });

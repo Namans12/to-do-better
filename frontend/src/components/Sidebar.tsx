@@ -302,7 +302,7 @@ export default function Sidebar() {
                         });
                         setMenuOpenId(group.id);
                       }}
-                      className="p-1 rounded-lg opacity-0 group-hover/item:opacity-100 hover:bg-slate-200 dark:hover:bg-slate-700 transition-all"
+                      className="p-1 rounded-lg opacity-100 lg:opacity-0 lg:group-hover/item:opacity-100 hover:bg-slate-200 dark:hover:bg-slate-700 transition-all"
                     >
                       <MoreHorizontal size={14} />
                     </button>

@@ -48,7 +48,9 @@ export default function App() {
 
   useEffect(() => {
     if (!settings.showShortcutHintsOnStart) return;
-    if (typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches) return;
+    // Matches the `lg` breakpoint the shell's sidebar/mobile-header split
+    // uses (Sidebar.tsx), so "mobile-ish" means the same thing everywhere.
+    if (typeof window !== "undefined" && window.matchMedia("(max-width: 1023px)").matches) return;
     const seenKey = "nodes-todo-shortcuts-seen";
     if (localStorage.getItem(seenKey)) return;
     setShortcutHelpOpen(true);

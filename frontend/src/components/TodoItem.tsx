@@ -635,7 +635,7 @@ function TodoItem({
 
         {/* Actions */}
         {!isEditing && !descriptionMode && (
-          <div className="flex items-center gap-1 opacity-0 group-hover/todo:opacity-100 transition-opacity duration-200">
+          <div className="flex items-center gap-1 opacity-100 lg:opacity-0 lg:group-hover/todo:opacity-100 transition-opacity duration-200">
             <button
               onClick={() => {
                 setEditTitle(todo.title);

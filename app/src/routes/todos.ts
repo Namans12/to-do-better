@@ -26,7 +26,7 @@ function parseReminderAt(value: unknown): string | null | undefined {
   return parsed.toISOString();
 }
 
-function snapshotTodo(
+export function snapshotTodo(
   _drizzleDb: ReturnType<typeof getDb>["db"],
   todo: typeof todos.$inferSelect | null | undefined
 ) {
@@ -50,7 +50,7 @@ function snapshotTodo(
   };
 }
 
-function getBlockingDependencyTitle(
+export function getBlockingDependencyTitle(
   drizzleDb: ReturnType<typeof getDb>["db"],
   todoId: string
 ): string | null {
@@ -518,7 +518,7 @@ export function createTodosRouter(dbOverride?: DbOverride) {
   router.patch("/:id/complete", async (c) => {
     try {
       const id = c.req.param("id");
-      const { db: drizzleDb } = db();
+      const { db: drizzleDb, sqlite } = db();
 
       // Find the todo
       const todo = drizzleDb
@@ -547,47 +547,54 @@ export function createTodosRouter(dbOverride?: DbOverride) {
         }
       }
 
-      drizzleDb
-        .update(todos)
-        .set({
-          is_completed: newStatus,
-          completed_at: newStatus === 1 ? now : null,
-          updated_at: now,
-        })
-        .where(eq(todos.id, id))
-        .run();
-
+      // The status update and the recurrence clone must land together — wrap
+      // both in one transaction so a crash between them can't silently drop
+      // the next occurrence (or leave an orphaned clone without its source
+      // marked complete).
       let recurringClone: typeof todos.$inferSelect | null = null;
-      const normalizedRule = normalizeRecurrenceRule(todo.recurrence_rule);
-      if (newStatus === 1 && todo.recurrence_enabled === 1 && normalizedRule) {
-        const anchor = todo.next_occurrence_at ?? todo.reminder_at ?? now;
-        const nextOccurrenceAt = computeNextOccurrence(anchor, normalizedRule, now);
-        if (nextOccurrenceAt) {
-          const maxPosResult = drizzleDb
-            .select({ maxPos: sql<number>`COALESCE(MAX(${todos.position}), -1)` })
-            .from(todos)
-            .where(and(eq(todos.group_id, todo.group_id), isNull(todos.deleted_at)))
-            .get();
-          recurringClone = {
-            id: uuidv4(),
-            group_id: todo.group_id,
-            title: todo.title,
-            description: todo.description,
-            high_priority: todo.high_priority,
-            reminder_at: todo.reminder_at ? nextOccurrenceAt : null,
-            recurrence_rule: normalizedRule,
-            recurrence_enabled: 1,
-            next_occurrence_at: nextOccurrenceAt,
-            is_completed: 0,
-            completed_at: null,
-            position: (maxPosResult?.maxPos ?? -1) + 1,
-            deleted_at: null,
-            created_at: now,
+      const transaction = sqlite.transaction(() => {
+        drizzleDb
+          .update(todos)
+          .set({
+            is_completed: newStatus,
+            completed_at: newStatus === 1 ? now : null,
             updated_at: now,
-          };
-          drizzleDb.insert(todos).values(recurringClone).run();
+          })
+          .where(eq(todos.id, id))
+          .run();
+
+        const normalizedRule = normalizeRecurrenceRule(todo.recurrence_rule);
+        if (newStatus === 1 && todo.recurrence_enabled === 1 && normalizedRule) {
+          const anchor = todo.next_occurrence_at ?? todo.reminder_at ?? now;
+          const nextOccurrenceAt = computeNextOccurrence(anchor, normalizedRule, now);
+          if (nextOccurrenceAt) {
+            const maxPosResult = drizzleDb
+              .select({ maxPos: sql<number>`COALESCE(MAX(${todos.position}), -1)` })
+              .from(todos)
+              .where(and(eq(todos.group_id, todo.group_id), isNull(todos.deleted_at)))
+              .get();
+            recurringClone = {
+              id: uuidv4(),
+              group_id: todo.group_id,
+              title: todo.title,
+              description: todo.description,
+              high_priority: todo.high_priority,
+              reminder_at: todo.reminder_at ? nextOccurrenceAt : null,
+              recurrence_rule: normalizedRule,
+              recurrence_enabled: 1,
+              next_occurrence_at: nextOccurrenceAt,
+              is_completed: 0,
+              completed_at: null,
+              position: (maxPosResult?.maxPos ?? -1) + 1,
+              deleted_at: null,
+              created_at: now,
+              updated_at: now,
+            };
+            drizzleDb.insert(todos).values(recurringClone).run();
+          }
         }
-      }
+      });
+      transaction();
 
       const updated = drizzleDb
         .select()

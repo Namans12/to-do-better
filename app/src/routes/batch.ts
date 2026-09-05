@@ -1,7 +1,11 @@
 import { Hono } from "hono";
 import { eq, isNull, and, sql } from "drizzle-orm";
+import { v4 as uuidv4 } from "uuid";
 import { getDb } from "../db/connection.js";
 import { groups, todos } from "../db/schema.js";
+import { logActivity } from "../lib/activity.js";
+import { computeNextOccurrence, normalizeRecurrenceRule } from "../lib/recurrence.js";
+import { getBlockingDependencyTitle, snapshotTodo } from "./todos.js";
 
 // Type for the injected DB (allows test override)
 type DbOverride = ReturnType<typeof getDb>;
@@ -41,6 +45,20 @@ export function createBatchRouter(dbOverride?: DbOverride) {
       const now = new Date().toISOString();
       const skippedIds: string[] = [];
       let affectedCount = 0;
+      // A batch can span groups, so each group needs its own running "next
+      // position" counter for recurrence clones — a single shared counter
+      // would misplace clones landing in the same group.
+      const nextPositionByGroup = new Map<string, number>();
+      const nextPositionForGroup = (groupId: string) => {
+        const cached = nextPositionByGroup.get(groupId);
+        if (cached !== undefined) return cached;
+        const maxPosResult = drizzleDb
+          .select({ maxPos: sql<number>`COALESCE(MAX(${todos.position}), -1)` })
+          .from(todos)
+          .where(and(eq(todos.group_id, groupId), isNull(todos.deleted_at)))
+          .get();
+        return (maxPosResult?.maxPos ?? -1) + 1;
+      };
 
       // Run in a transaction
       const transaction = sqlite.transaction(() => {
@@ -57,16 +75,68 @@ export function createBatchRouter(dbOverride?: DbOverride) {
             continue;
           }
 
-          // Mark as completed
+          // Match the single-todo endpoint: refuse to complete a todo that's
+          // still blocked by an earlier incomplete item in a dependency chain.
+          if (todo.is_completed !== 1) {
+            const blockerTitle = getBlockingDependencyTitle(drizzleDb, id);
+            if (blockerTitle) {
+              skippedIds.push(id);
+              continue;
+            }
+          }
+
+          const wasAlreadyCompleted = todo.is_completed === 1;
           drizzleDb
             .update(todos)
             .set({
               is_completed: 1,
-              completed_at: todo.is_completed === 1 ? (todo.completed_at ?? now) : now,
+              completed_at: wasAlreadyCompleted ? (todo.completed_at ?? now) : now,
               updated_at: now,
             })
             .where(eq(todos.id, id))
             .run();
+
+          let recurringClone: typeof todos.$inferSelect | null = null;
+          const normalizedRule = normalizeRecurrenceRule(todo.recurrence_rule);
+          if (!wasAlreadyCompleted && todo.recurrence_enabled === 1 && normalizedRule) {
+            const anchor = todo.next_occurrence_at ?? todo.reminder_at ?? now;
+            const nextOccurrenceAt = computeNextOccurrence(anchor, normalizedRule, now);
+            if (nextOccurrenceAt) {
+              const position = nextPositionForGroup(todo.group_id);
+              nextPositionByGroup.set(todo.group_id, position + 1);
+              recurringClone = {
+                id: uuidv4(),
+                group_id: todo.group_id,
+                title: todo.title,
+                description: todo.description,
+                high_priority: todo.high_priority,
+                reminder_at: todo.reminder_at ? nextOccurrenceAt : null,
+                recurrence_rule: normalizedRule,
+                recurrence_enabled: 1,
+                next_occurrence_at: nextOccurrenceAt,
+                is_completed: 0,
+                completed_at: null,
+                position,
+                deleted_at: null,
+                created_at: now,
+                updated_at: now,
+              };
+              drizzleDb.insert(todos).values(recurringClone).run();
+            }
+          }
+
+          const updated = drizzleDb.select().from(todos).where(eq(todos.id, id)).get();
+          logActivity(drizzleDb, {
+            entity_type: "todo",
+            entity_id: id,
+            action: "completed",
+            summary: `Completed task "${updated?.title ?? todo.title}"`,
+            payload: {
+              before: snapshotTodo(drizzleDb, todo),
+              after: snapshotTodo(drizzleDb, updated),
+              recurring_clone: snapshotTodo(drizzleDb, recurringClone),
+            },
+          });
 
           affectedCount++;
         }
@@ -131,6 +201,18 @@ export function createBatchRouter(dbOverride?: DbOverride) {
             .set({ deleted_at: now, updated_at: now })
             .where(eq(todos.id, id))
             .run();
+
+          const updated = drizzleDb.select().from(todos).where(eq(todos.id, id)).get();
+          logActivity(drizzleDb, {
+            entity_type: "todo",
+            entity_id: id,
+            action: "deleted",
+            summary: `Moved task "${updated?.title ?? todo.title}" to trash`,
+            payload: {
+              before: snapshotTodo(drizzleDb, todo),
+              after: snapshotTodo(drizzleDb, updated),
+            },
+          });
 
           affectedCount++;
         }
@@ -219,6 +301,18 @@ export function createBatchRouter(dbOverride?: DbOverride) {
             .set({ group_id: targetGroupId, position: nextPosition, updated_at: now })
             .where(eq(todos.id, id))
             .run();
+
+          const updated = drizzleDb.select().from(todos).where(eq(todos.id, id)).get();
+          logActivity(drizzleDb, {
+            entity_type: "todo",
+            entity_id: id,
+            action: "moved",
+            summary: `Moved task "${updated?.title ?? todo.title}" to "${targetGroup.name}"`,
+            payload: {
+              before: snapshotTodo(drizzleDb, todo),
+              after: snapshotTodo(drizzleDb, updated),
+            },
+          });
 
           nextPosition += 1;
           affectedCount++;

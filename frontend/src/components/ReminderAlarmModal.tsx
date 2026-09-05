@@ -71,8 +71,8 @@ export default function ReminderAlarmModal({
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/50 px-4">
-      <div className="w-full max-w-md rounded-2xl border border-amber-400/60 bg-amber-50 dark:bg-slate-900 shadow-2xl overflow-hidden">
+    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/50 px-4 py-6">
+      <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-2xl border border-amber-400/60 bg-amber-50 dark:bg-slate-900 shadow-2xl">
         <div className="px-5 py-4 bg-gradient-to-r from-amber-200 to-yellow-200 dark:from-amber-500/20 dark:to-yellow-500/20 border-b border-amber-300/70 dark:border-amber-400/30">
           <div className="flex items-center gap-2 text-amber-900 dark:text-amber-300">
             <AlertTriangle size={18} />

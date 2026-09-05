@@ -4,6 +4,7 @@ import {
   EyeOff,
   LayoutGrid,
   Maximize2,
+  MoreVertical,
   Minimize2,
   Minus,
   Plus,
@@ -56,19 +57,29 @@ function GraphToolbar({
 }: GraphToolbarProps) {
   const [isLayoutMenuOpen, setIsLayoutMenuOpen] = useState(false);
   const layoutMenuRef = useRef<HTMLDivElement>(null);
+  // Below `sm`, the always-visible button column (layout + quick-add + panel
+  // toggle + cut mode + fullscreen + zoom) can stack tall enough to cover a
+  // meaningful fraction of a phone screen. Fold the secondary actions
+  // (legend toggle, cut mode, zoom) behind one "more" popover there instead.
+  const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!isLayoutMenuOpen) return;
+    if (!isLayoutMenuOpen && !isMoreMenuOpen) return;
 
     const onPointerDown = (event: PointerEvent) => {
-      if (!layoutMenuRef.current?.contains(event.target as Node)) {
+      if (isLayoutMenuOpen && !layoutMenuRef.current?.contains(event.target as Node)) {
         setIsLayoutMenuOpen(false);
+      }
+      if (isMoreMenuOpen && !moreMenuRef.current?.contains(event.target as Node)) {
+        setIsMoreMenuOpen(false);
       }
     };
 
     const onEscape = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setIsLayoutMenuOpen(false);
+        setIsMoreMenuOpen(false);
       }
     };
 
@@ -78,7 +89,7 @@ function GraphToolbar({
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onEscape);
     };
-  }, [isLayoutMenuOpen]);
+  }, [isLayoutMenuOpen, isMoreMenuOpen]);
 
   const buttonClassName =
     "flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white/80 shadow-md backdrop-blur-sm transition-all duration-150 hover:bg-white hover:shadow-lg dark:border-slate-700 dark:bg-slate-900/80 dark:hover:bg-slate-800 sm:h-8 sm:w-8 touch-manipulation";
@@ -150,32 +161,50 @@ function GraphToolbar({
           <Plus size={14} className="text-slate-600 dark:text-slate-300" />
         </button>
       )}
-      <button
-        onClick={onTogglePanel}
-        title={showPanel ? "Hide controls" : "Show controls"}
-        aria-label={showPanel ? "Hide graph controls" : "Show graph controls"}
-        aria-pressed={showPanel}
-        className={buttonClassName}
-      >
-        {showPanel ? (
-          <EyeOff size={14} className="text-slate-600 dark:text-slate-300" />
-        ) : (
-          <Eye size={14} className="text-slate-600 dark:text-slate-300" />
+      {/* Secondary actions (legend toggle, cut mode, zoom) stay inline at
+          sm+ but fold behind a "more" popover on phones so the always-visible
+          column doesn't stack tall enough to cover the canvas. */}
+      <div className="hidden sm:contents">
+        <button
+          onClick={onTogglePanel}
+          title={showPanel ? "Hide controls" : "Show controls"}
+          aria-label={showPanel ? "Hide graph controls" : "Show graph controls"}
+          aria-pressed={showPanel}
+          className={buttonClassName}
+        >
+          {showPanel ? (
+            <EyeOff size={14} className="text-slate-600 dark:text-slate-300" />
+          ) : (
+            <Eye size={14} className="text-slate-600 dark:text-slate-300" />
+          )}
+        </button>
+        <button
+          onClick={onToggleCutMode}
+          title={isCutMode ? "Exit cut mode" : "Cut edges"}
+          aria-label={isCutMode ? "Exit cut mode" : "Enter cut mode"}
+          aria-pressed={isCutMode}
+          className={`flex h-9 w-9 items-center justify-center rounded-xl border shadow-md backdrop-blur-sm transition-all duration-150 hover:shadow-lg sm:h-8 sm:w-8 touch-manipulation ${
+            isCutMode
+              ? "bg-rose-500 text-white border-rose-400"
+              : "bg-white/80 dark:bg-slate-900/80 border-slate-200 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-800"
+          }`}
+        >
+          <Scissors size={14} className={isCutMode ? "text-white" : "text-slate-600 dark:text-slate-300"} />
+        </button>
+        {isFullscreen && (
+          <>
+            <button onClick={onZoomOut} title="Zoom out" className={buttonClassName}>
+              <span className="sr-only">Zoom out</span>
+              <Minus size={14} className="text-slate-600 dark:text-slate-300" />
+            </button>
+            <button onClick={onZoomIn} title="Zoom in" className={buttonClassName}>
+              <span className="sr-only">Zoom in</span>
+              <Plus size={14} className="text-slate-600 dark:text-slate-300" />
+            </button>
+          </>
         )}
-      </button>
-      <button
-        onClick={onToggleCutMode}
-        title={isCutMode ? "Exit cut mode" : "Cut edges"}
-        aria-label={isCutMode ? "Exit cut mode" : "Enter cut mode"}
-        aria-pressed={isCutMode}
-        className={`flex h-9 w-9 items-center justify-center rounded-xl border shadow-md backdrop-blur-sm transition-all duration-150 hover:shadow-lg sm:h-8 sm:w-8 touch-manipulation ${
-          isCutMode
-            ? "bg-rose-500 text-white border-rose-400"
-            : "bg-white/80 dark:bg-slate-900/80 border-slate-200 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-800"
-        }`}
-      >
-        <Scissors size={14} className={isCutMode ? "text-white" : "text-slate-600 dark:text-slate-300"} />
-      </button>
+      </div>
+
       <button
         onClick={onToggleFullscreen}
         title={isFullscreen ? "Exit fullscreen" : "Open fullscreen"}
@@ -188,18 +217,84 @@ function GraphToolbar({
           <Maximize2 size={14} className="text-slate-600 dark:text-slate-300" />
         )}
       </button>
-      {isFullscreen && (
-        <>
-          <button onClick={onZoomOut} title="Zoom out" className={buttonClassName}>
-            <span className="sr-only">Zoom out</span>
-            <Minus size={14} className="text-slate-600 dark:text-slate-300" />
-          </button>
-          <button onClick={onZoomIn} title="Zoom in" className={buttonClassName}>
-            <span className="sr-only">Zoom in</span>
-            <Plus size={14} className="text-slate-600 dark:text-slate-300" />
-          </button>
-        </>
-      )}
+
+      <div ref={moreMenuRef} className="relative sm:hidden">
+        <button
+          type="button"
+          onClick={() => setIsMoreMenuOpen((value) => !value)}
+          title="More graph controls"
+          aria-label="More graph controls"
+          aria-haspopup="menu"
+          aria-expanded={isMoreMenuOpen}
+          className={buttonClassName}
+        >
+          <MoreVertical size={14} className="text-slate-600 dark:text-slate-300" />
+        </button>
+        {isMoreMenuOpen && (
+          <div
+            role="menu"
+            className="absolute right-0 top-[calc(100%+0.35rem)] z-40 min-w-[9.5rem] overflow-hidden rounded-xl border border-slate-200 bg-white/98 p-1 shadow-xl backdrop-blur-md dark:border-slate-700 dark:bg-slate-900/95"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onTogglePanel();
+                setIsMoreMenuOpen(false);
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              {showPanel ? <EyeOff size={14} /> : <Eye size={14} />}
+              {showPanel ? "Hide controls" : "Show controls"}
+            </button>
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={isCutMode}
+              onClick={() => {
+                onToggleCutMode();
+                setIsMoreMenuOpen(false);
+              }}
+              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium ${
+                isCutMode
+                  ? "bg-rose-500 text-white"
+                  : "text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+              }`}
+            >
+              <Scissors size={14} />
+              {isCutMode ? "Exit cut mode" : "Cut edges"}
+            </button>
+            {isFullscreen && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onZoomOut();
+                    setIsMoreMenuOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <Minus size={14} />
+                  Zoom out
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onZoomIn();
+                    setIsMoreMenuOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <Plus size={14} />
+                  Zoom in
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

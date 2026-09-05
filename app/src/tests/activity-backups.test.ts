@@ -6,27 +6,27 @@ import { createTestContext } from "./helpers.js";
 describe("Activity and backups API", () => {
   let ctx: ReturnType<typeof createTestContext>;
   const backupDir = path.join(process.cwd(), "data", "backups");
+  const templateDir = path.join(process.cwd(), "data", "templates");
+
+  function clearJsonDir(dir: string) {
+    if (!fs.existsSync(dir)) return;
+    for (const file of fs.readdirSync(dir)) {
+      if (file.endsWith(".json")) {
+        fs.unlinkSync(path.join(dir, file));
+      }
+    }
+  }
 
   beforeEach(() => {
     ctx = createTestContext();
-    if (fs.existsSync(backupDir)) {
-      for (const file of fs.readdirSync(backupDir)) {
-        if (file.endsWith(".json")) {
-          fs.unlinkSync(path.join(backupDir, file));
-        }
-      }
-    }
+    clearJsonDir(backupDir);
+    clearJsonDir(templateDir);
   });
 
   afterEach(() => {
     ctx.cleanup();
-    if (fs.existsSync(backupDir)) {
-      for (const file of fs.readdirSync(backupDir)) {
-        if (file.endsWith(".json")) {
-          fs.unlinkSync(path.join(backupDir, file));
-        }
-      }
-    }
+    clearJsonDir(backupDir);
+    clearJsonDir(templateDir);
   });
 
   it("logs todo activity and returns it from the activity feed", async () => {
@@ -234,5 +234,108 @@ describe("Activity and backups API", () => {
       method: "DELETE",
     });
     expect(deleteTemplateRes.status).toBe(200);
+  });
+
+  it("preserves branch-tree parent linkage through a template snapshot/apply round-trip", async () => {
+    const sourceGroupRes = await ctx.app.request("/api/groups", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Branch Template Source" }),
+    });
+    const sourceGroupBody = await sourceGroupRes.json();
+    const sourceGroupId = sourceGroupBody.data.id;
+
+    async function createTodo(title: string) {
+      const res = await ctx.app.request(`/api/groups/${sourceGroupId}/todos`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title }),
+      });
+      const body = await res.json();
+      return body.data.id as string;
+    }
+
+    // Tree shape: root -> [childA, childB], childA -> [grandchild]
+    const rootId = await createTodo("Root");
+    const childAId = await createTodo("Child A");
+    const childBId = await createTodo("Child B");
+    const grandchildId = await createTodo("Grandchild");
+
+    const createConnRes = await ctx.app.request("/api/connections", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ todoIds: [rootId, childAId], kind: "branch" }),
+    });
+    const createConnBody = await createConnRes.json();
+    expect(createConnRes.status).toBe(201);
+    const connectionId = createConnBody.data.id as string;
+
+    await ctx.app.request(`/api/connections/${connectionId}/items`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ todoId: childBId, parentTodoId: rootId }),
+    });
+    await ctx.app.request(`/api/connections/${connectionId}/items`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ todoId: grandchildId, parentTodoId: childAId }),
+    });
+
+    const templateRes = await ctx.app.request("/api/templates", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source_group_id: sourceGroupId, name: "Branch Template" }),
+    });
+    const templateBody = await templateRes.json();
+    expect(templateRes.status).toBe(201);
+    expect(templateBody.data.counts.connections).toBe(1);
+
+    const targetGroupRes = await ctx.app.request("/api/groups", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Branch Template Target" }),
+    });
+    const targetGroupBody = await targetGroupRes.json();
+    const targetGroupId = targetGroupBody.data.id;
+
+    const applyRes = await ctx.app.request(`/api/templates/${templateBody.data.id}/apply`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ group_id: targetGroupId }),
+    });
+    const applyBody = await applyRes.json();
+    expect(applyRes.status).toBe(200);
+    expect(applyBody.data.created_todo_count).toBe(4);
+    expect(applyBody.data.created_connection_count).toBe(1);
+
+    const targetTodosRes = await ctx.app.request(`/api/groups/${targetGroupId}/todos`);
+    const targetTodosBody = await targetTodosRes.json();
+    expect(targetTodosBody.data).toHaveLength(4);
+    const idByTitle = new Map<string, string>(
+      targetTodosBody.data.map((todo: any) => [todo.title, todo.id])
+    );
+
+    const connectionsRes = await ctx.app.request("/api/connections");
+    const connectionsBody = await connectionsRes.json();
+    const appliedConnection = connectionsBody.data.find(
+      (conn: any) =>
+        conn.kind === "branch" &&
+        conn.items.some((item: any) => item.todo_id === idByTitle.get("Root"))
+    );
+    expect(appliedConnection).toBeTruthy();
+    expect(appliedConnection.id).not.toBe(connectionId);
+
+    const itemByTodoId = new Map(
+      appliedConnection.items.map((item: any) => [item.todo_id, item])
+    );
+    const newRootId = idByTitle.get("Root")!;
+    const newChildAId = idByTitle.get("Child A")!;
+    const newChildBId = idByTitle.get("Child B")!;
+    const newGrandchildId = idByTitle.get("Grandchild")!;
+
+    expect((itemByTodoId.get(newRootId) as any).parent_todo_id).toBeNull();
+    expect((itemByTodoId.get(newChildAId) as any).parent_todo_id).toBe(newRootId);
+    expect((itemByTodoId.get(newChildBId) as any).parent_todo_id).toBe(newRootId);
+    expect((itemByTodoId.get(newGrandchildId) as any).parent_todo_id).toBe(newChildAId);
   });
 });

@@ -9,9 +9,9 @@ import { logActivity } from "../lib/activity.js";
 type DbOverride = ReturnType<typeof getDb>;
 const CONNECTION_KINDS = ["sequence", "dependency", "branch", "related"] as const;
 type ConnectionKind = (typeof CONNECTION_KINDS)[number];
-const MAX_CONNECTION_ITEMS = 7;
-const MAX_BRANCH_CHILDREN = 2;
-const MAX_BRANCH_DEPTH = 7;
+export const MAX_CONNECTION_ITEMS = 7;
+export const MAX_BRANCH_CHILDREN = 2;
+export const MAX_BRANCH_DEPTH = 7;
 type ConnectionResponseItem = {
   id: string;
   todo_id: string;
@@ -33,7 +33,7 @@ function normalizeConnectionKind(value: unknown): ConnectionKind | null {
     : null;
 }
 
-function normalizeBranchItems<T extends { todo_id: string; parent_todo_id: string | null; position: number }>(
+export function normalizeBranchItems<T extends { todo_id: string; parent_todo_id: string | null; position: number }>(
   items: T[]
 ) {
   const ordered = [...items].sort((a, b) => a.position - b.position);
@@ -69,7 +69,7 @@ function getBranchItemsPreorder<T extends { todo_id: string; parent_todo_id: str
   return ordered;
 }
 
-function validateBranchItems<T extends { todo_id: string; parent_todo_id: string | null; position: number }>(
+export function validateBranchItems<T extends { todo_id: string; parent_todo_id: string | null; position: number }>(
   rawItems: T[]
 ) {
   if (rawItems.length > MAX_CONNECTION_ITEMS) {

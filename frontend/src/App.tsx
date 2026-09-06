@@ -233,10 +233,14 @@ export default function App() {
       }
     >
       <div className="h-screen flex overflow-hidden relative">
-      {/* Mobile sidebar overlay */}
+      {/* Mobile sidebar overlay. z-[200] is intentionally far above anything
+          content views use internally (GraphView alone goes up to z-95 for
+          its own overlays, plus a z-[250] boundary-glow effect) — z-30 here
+          used to lose to those on mobile, so opening the drawer didn't
+          actually block touches to whatever view was open behind it. */}
       {sidebarOpen && (
         <div
-          className="fixed inset-0 bg-black/40 z-20 lg:hidden animate-fade-in"
+          className="fixed inset-0 bg-black/40 z-[200] lg:hidden animate-fade-in"
           onClick={() => setSidebarOpen(false)}
         />
       )}
@@ -256,10 +260,11 @@ export default function App() {
         <Menu size={16} />
       </button>
 
-      {/* Sidebar */}
+      {/* Sidebar. z-[201] — one above the mobile overlay backdrop's z-[200],
+          so the drawer itself stays visible above its own backdrop. */}
       <aside
         className={`
-          fixed lg:static inset-y-0 left-0 z-30
+          fixed lg:static inset-y-0 left-0 z-[201] lg:z-30
           w-72 lg:overflow-hidden
           transform transition-transform duration-300 ease-out
           lg:transform-none lg:transition-[width] lg:duration-300

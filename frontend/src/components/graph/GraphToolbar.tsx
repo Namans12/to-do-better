@@ -96,15 +96,22 @@ function GraphToolbar({
   }, [isLayoutMenuOpen, isMoreMenuOpen]);
 
   const buttonClassName =
-    "flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white/80 shadow-md backdrop-blur-sm transition-all duration-150 hover:bg-white hover:shadow-lg dark:border-slate-700 dark:bg-slate-900/80 dark:hover:bg-slate-800 sm:h-8 sm:w-8 touch-manipulation";
+    "pointer-events-auto flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200 bg-white/80 shadow-md backdrop-blur-sm transition-all duration-150 hover:bg-white hover:shadow-lg dark:border-slate-700 dark:bg-slate-900/80 dark:hover:bg-slate-800 sm:h-8 sm:w-8 touch-manipulation";
 
   return (
+    // pointer-events-none here, restored to pointer-events-auto on each
+    // interactive child below: this wrapper's bounding box (gaps between
+    // buttons included) used to silently absorb every touch inside it, even
+    // where nothing was drawn — blocking any node that scrolled underneath
+    // this floating overlay from ever being reachable. Now only the actual
+    // buttons/menus block touches; the empty space between them passes
+    // through to whatever node is behind it.
     <div
-      className={`absolute right-4 z-30 flex flex-col items-end gap-2 sm:flex-row sm:items-center ${
+      className={`pointer-events-none absolute right-4 z-30 flex flex-col items-end gap-2 sm:flex-row sm:items-center ${
         isFullscreen ? "top-8" : "top-3"
       }`}
     >
-      <div ref={layoutMenuRef} className="relative">
+      <div ref={layoutMenuRef} className="pointer-events-auto relative">
         <button
           type="button"
           onClick={() => setIsLayoutMenuOpen((value) => !value)}
@@ -187,7 +194,7 @@ function GraphToolbar({
           title={isCutMode ? "Exit cut mode" : "Cut edges"}
           aria-label={isCutMode ? "Exit cut mode" : "Enter cut mode"}
           aria-pressed={isCutMode}
-          className={`flex h-9 w-9 items-center justify-center rounded-xl border shadow-md backdrop-blur-sm transition-all duration-150 hover:shadow-lg sm:h-8 sm:w-8 touch-manipulation ${
+          className={`pointer-events-auto flex h-9 w-9 items-center justify-center rounded-xl border shadow-md backdrop-blur-sm transition-all duration-150 hover:shadow-lg sm:h-8 sm:w-8 touch-manipulation ${
             isCutMode
               ? "bg-rose-500 text-white border-rose-400"
               : "bg-white/80 dark:bg-slate-900/80 border-slate-200 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-800"
@@ -222,7 +229,7 @@ function GraphToolbar({
         )}
       </button>
 
-      <div ref={moreMenuRef} className="relative sm:hidden">
+      <div ref={moreMenuRef} className="pointer-events-auto relative sm:hidden">
         <button
           type="button"
           onClick={() => setIsMoreMenuOpen((value) => !value)}

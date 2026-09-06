@@ -1763,35 +1763,80 @@ export default function GraphView() {
     longPressTargetRef.current = null;
   }, []);
 
+  // Shared by the header's immediate drag-start and the card-wide
+  // movement-promotion below, so both begin a drag identically.
+  const beginNodeDrag = useCallback(
+    (clientX: number, clientY: number, pointerType: string, id: string) => {
+      const p = positions[id];
+      if (!p) return;
+      userMovedSinceLoadRef.current = true;
+      dragStartPositionRef.current = { x: p.x, y: p.y };
+      dragPointerTypeRef.current = pointerType;
+      const rect = canvasRef.current?.getBoundingClientRect();
+      const scrollLeft = canvasRef.current?.scrollLeft ?? 0;
+      const scrollTop = canvasRef.current?.scrollTop ?? 0;
+      const contentX = (clientX - (rect?.left ?? 0) + scrollLeft) / zoomScale;
+      const contentY = (clientY - (rect?.top ?? 0) + scrollTop) / zoomScale;
+      setDraggingNode(id);
+      setDragOffset({
+        x: contentX - p.x,
+        y: contentY - p.y,
+      });
+    },
+    [positions, zoomScale]
+  );
+
   const onNodeDown = (e: ReactPointerEvent, id: string) => {
     e.preventDefault();
     e.stopPropagation();
     if ("pointerId" in e) {
       e.currentTarget.setPointerCapture?.(e.pointerId);
     }
-    const p = positions[id];
-    if (!p) return;
-    userMovedSinceLoadRef.current = true;
-    dragStartPositionRef.current = { x: p.x, y: p.y };
-    dragPointerTypeRef.current = e.pointerType;
-    const rect = canvasRef.current?.getBoundingClientRect();
-    const scrollLeft = canvasRef.current?.scrollLeft ?? 0;
-    const scrollTop = canvasRef.current?.scrollTop ?? 0;
-    const contentX = (e.clientX - (rect?.left ?? 0) + scrollLeft) / zoomScale;
-    const contentY = (e.clientY - (rect?.top ?? 0) + scrollTop) / zoomScale;
-    setDraggingNode(id);
-    setDragOffset({
-      x: contentX - p.x,
-      y: contentY - p.y,
-    });
+    beginNodeDrag(e.clientX, e.clientY, e.pointerType, id);
   };
+
+  // Only the header strip has its own onPointerDown drag handle. On a small
+  // phone viewport a node is frequently scrolled so only its lower portion
+  // (no header) is visible, making it impossible to grab at all from there.
+  // So the rest of the card also accepts touch/pen drags — disambiguated
+  // from the long-press-to-edit gesture by movement: holding still opens the
+  // inspector (existing behavior), moving beyond a small threshold before
+  // that fires promotes straight into a node drag instead.
+  const CARD_DRAG_PROMOTE_PX = 8;
 
   const onNodeCardPointerDown = useCallback(
     (e: ReactPointerEvent<HTMLDivElement>, id: string) => {
       if (e.pointerType !== "touch" && e.pointerType !== "pen") return;
       clearLongPress();
       longPressTargetRef.current = id;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const pointerId = e.pointerId;
+      const target = e.currentTarget;
+
+      const cleanupPromotionWatch = () => {
+        window.removeEventListener("pointermove", onMoveBeforeLongPress);
+        window.removeEventListener("pointerup", cleanupPromotionWatch);
+        window.removeEventListener("pointercancel", cleanupPromotionWatch);
+      };
+
+      function onMoveBeforeLongPress(moveEvent: PointerEvent) {
+        if (moveEvent.pointerId !== pointerId) return;
+        const dx = moveEvent.clientX - startX;
+        const dy = moveEvent.clientY - startY;
+        if (Math.hypot(dx, dy) <= CARD_DRAG_PROMOTE_PX) return;
+        cleanupPromotionWatch();
+        clearLongPress();
+        target.setPointerCapture?.(pointerId);
+        beginNodeDrag(moveEvent.clientX, moveEvent.clientY, moveEvent.pointerType, id);
+      }
+
+      window.addEventListener("pointermove", onMoveBeforeLongPress);
+      window.addEventListener("pointerup", cleanupPromotionWatch);
+      window.addEventListener("pointercancel", cleanupPromotionWatch);
+
       longPressTimerRef.current = setTimeout(() => {
+        cleanupPromotionWatch();
         if (draggingNode || longPressTargetRef.current !== id) return;
         setIsCreatingTodo(false);
         setSelectedTodoId(id);
@@ -1799,7 +1844,7 @@ export default function GraphView() {
         clearLongPress();
       }, 420);
     },
-    [clearLongPress, draggingNode]
+    [beginNodeDrag, clearLongPress, draggingNode]
   );
 
   /* ── Drag: connect ──────────────────────────────── */
@@ -3398,7 +3443,7 @@ export default function GraphView() {
                         openTodoInspector(todo.id);
                       }
                     }}
-                    className={`relative h-full rounded-xl border-2 transition-shadow duration-150 ${
+                    className={`relative h-full rounded-xl border-2 transition-shadow duration-150 touch-none ${
                       todo.high_priority === 1 ? "priority-warning" : ""
                     } ${
                       isDragging

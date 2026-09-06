@@ -67,7 +67,11 @@ function GraphToolbar({
   useEffect(() => {
     if (!isLayoutMenuOpen && !isMoreMenuOpen) return;
 
-    const onPointerDown = (event: PointerEvent) => {
+    // 'click' (not 'pointerdown') so a tap ON a menu item always finishes its
+    // own onClick first — pointerdown fires before click, so using it here
+    // risked this outside-close effect and the item's own tap resolving in
+    // an order that could vary by browser/touch stack.
+    const onOutsideClick = (event: MouseEvent) => {
       if (isLayoutMenuOpen && !layoutMenuRef.current?.contains(event.target as Node)) {
         setIsLayoutMenuOpen(false);
       }
@@ -83,10 +87,10 @@ function GraphToolbar({
       }
     };
 
-    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("click", onOutsideClick);
     window.addEventListener("keydown", onEscape);
     return () => {
-      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("click", onOutsideClick);
       window.removeEventListener("keydown", onEscape);
     };
   }, [isLayoutMenuOpen, isMoreMenuOpen]);
@@ -96,7 +100,7 @@ function GraphToolbar({
 
   return (
     <div
-      className={`absolute right-3 z-30 flex flex-col items-end gap-2 sm:flex-row sm:items-center ${
+      className={`absolute right-4 z-30 flex flex-col items-end gap-2 sm:flex-row sm:items-center ${
         isFullscreen ? "top-8" : "top-3"
       }`}
     >
@@ -107,7 +111,7 @@ function GraphToolbar({
           aria-label="Current auto layout"
           aria-haspopup="menu"
           aria-expanded={isLayoutMenuOpen}
-          className="flex h-9 items-center gap-2 rounded-xl border border-slate-200 bg-white/85 px-2.5 shadow-md backdrop-blur-sm transition-all duration-150 hover:bg-white hover:shadow-lg focus-visible:border-indigo-300 focus-visible:ring-2 focus-visible:ring-indigo-200/70 dark:border-slate-700 dark:bg-slate-900/85 dark:hover:bg-slate-800 dark:focus-visible:border-indigo-500/60 dark:focus-visible:ring-indigo-500/25 sm:h-8"
+          className="flex h-9 items-center gap-2 rounded-xl border border-slate-200 bg-white/85 px-2.5 shadow-md backdrop-blur-sm transition-all duration-150 hover:bg-white hover:shadow-lg focus-visible:border-indigo-300 focus-visible:ring-2 focus-visible:ring-indigo-200/70 dark:border-slate-700 dark:bg-slate-900/85 dark:hover:bg-slate-800 dark:focus-visible:border-indigo-500/60 dark:focus-visible:ring-indigo-500/25 sm:h-8 touch-manipulation"
         >
           <LayoutGrid size={12} className="text-indigo-500" />
           <span className="min-w-[72px] text-left text-[11px] font-medium text-slate-700 dark:text-slate-100">
@@ -138,7 +142,7 @@ function GraphToolbar({
                     onApplyLayout(mode);
                     setIsLayoutMenuOpen(false);
                   }}
-                  className={`flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors ${
+                  className={`flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium transition-colors touch-manipulation ${
                     isActive
                       ? "bg-indigo-500 text-white"
                       : "text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
@@ -242,7 +246,7 @@ function GraphToolbar({
                 onTogglePanel();
                 setIsMoreMenuOpen(false);
               }}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800 touch-manipulation"
             >
               {showPanel ? <EyeOff size={14} /> : <Eye size={14} />}
               {showPanel ? "Hide controls" : "Show controls"}
@@ -255,7 +259,7 @@ function GraphToolbar({
                 onToggleCutMode();
                 setIsMoreMenuOpen(false);
               }}
-              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium ${
+              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium touch-manipulation ${
                 isCutMode
                   ? "bg-rose-500 text-white"
                   : "text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
@@ -273,7 +277,7 @@ function GraphToolbar({
                     onZoomOut();
                     setIsMoreMenuOpen(false);
                   }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800 touch-manipulation"
                 >
                   <Minus size={14} />
                   Zoom out
@@ -285,7 +289,7 @@ function GraphToolbar({
                     onZoomIn();
                     setIsMoreMenuOpen(false);
                   }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800 touch-manipulation"
                 >
                   <Plus size={14} />
                   Zoom in

@@ -536,6 +536,27 @@ export default function GraphView() {
   const [showPanel, setShowPanel] = useState(
     () => typeof window !== "undefined" && window.matchMedia("(min-width: 1024px)").matches
   );
+  // The "long-press or double-tap to edit" hint had no dismiss and no
+  // auto-hide, so it sat permanently over whatever node happened to render
+  // near the top-left — including in fullscreen. Show it once, briefly, then
+  // remember it's been seen (same convention as the shortcuts-hint modal in
+  // App.tsx) so it never blocks content again.
+  const [showMobileEditHint, setShowMobileEditHint] = useState(
+    () => typeof window !== "undefined" && !localStorage.getItem("nodes-todo-graph-hint-seen")
+  );
+  const dismissMobileEditHint = useCallback(() => {
+    setShowMobileEditHint(false);
+    try {
+      localStorage.setItem("nodes-todo-graph-hint-seen", "true");
+    } catch {
+      // ignore storage errors (private browsing, quota, etc.)
+    }
+  }, []);
+  useEffect(() => {
+    if (!showMobileEditHint) return;
+    const timer = setTimeout(dismissMobileEditHint, 3500);
+    return () => clearTimeout(timer);
+  }, [showMobileEditHint, dismissMobileEditHint]);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isCutMode, setIsCutMode] = useState(false);
   const [hoverEdgeKey, setHoverEdgeKey] = useState<string | null>(null);
@@ -2718,11 +2739,17 @@ export default function GraphView() {
             }
             onQuickAdd={() => void handleQuickAddTodo()}
           />
-          <div className="pointer-events-none absolute left-3 top-16 z-20 sm:hidden">
-            <div className="rounded-full bg-slate-900/85 px-3 py-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-white shadow-sm dark:bg-slate-100/90 dark:text-slate-900">
-              Long-press or double-tap to edit
+          {showMobileEditHint && (
+            <div className="pointer-events-none absolute left-3 top-16 z-20 sm:hidden">
+              <button
+                type="button"
+                onClick={dismissMobileEditHint}
+                className="pointer-events-auto rounded-full bg-slate-900/85 px-3 py-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-white shadow-sm transition-opacity duration-300 dark:bg-slate-100/90 dark:text-slate-900"
+              >
+                Long-press or double-tap to edit
+              </button>
             </div>
-          </div>
+          )}
 
           {selectedConnection && !isCutMode && (
             <GraphConnectionInspector

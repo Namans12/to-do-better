@@ -153,6 +153,41 @@ const snapGrid = (v: number, max: number, min = 0) =>
 const canonicalPairKey = (a: string, b: string) =>
   a < b ? `${a}|${b}` : `${b}|${a}`;
 
+// Several producers (auto-layout restore, remote hydration) rebuild the
+// positions object from scratch even when nothing actually moved — new
+// object, new nested {x,y} refs, but identical values. That identity churn
+// cascades into groupEdges/edgePortMap and re-triggers the full O(edges²)
+// router. Value-compare before committing so unchanged layouts return the
+// same reference and skip the cascade.
+const samePositions = (
+  a: Record<string, NodePosition>,
+  b: Record<string, NodePosition>
+) => {
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    const pa = a[key];
+    const pb = b[key];
+    if (!pb || pa!.x !== pb.x || pa!.y !== pb.y) return false;
+  }
+  return true;
+};
+
+// dedupeGraphTodos always allocates a fresh array, so every refreshTodos()
+// (fired after each connect/cut/create) churns `todos` identity even when
+// no row actually changed — which re-fires the auto-layout effect and, via
+// groupEdges, the router. updated_at is a cheap per-row change signal;
+// order-independent since API/sync refetches don't guarantee stable order.
+const sameTodoList = (a: Todo[], b: Todo[]) => {
+  if (a.length !== b.length) return false;
+  const bStamps = new Map(b.map((t) => [t.id, t.updated_at]));
+  for (const t of a) {
+    if (bStamps.get(t.id) !== t.updated_at) return false;
+  }
+  return true;
+};
+
 const layoutLabelMap: Record<GraphLayoutMode, string> = {
   smart: "Manual",
   horizontal: "Horizontal",
@@ -689,7 +724,8 @@ export default function GraphView() {
       return;
     }
     if (groupId === selectedGroupId) {
-      setTodos(dedupeGraphTodos(syncedTodos.filter((t) => !t.deleted_at)));
+      const deduped = dedupeGraphTodos(syncedTodos.filter((t) => !t.deleted_at));
+      setTodos((prev) => (sameTodoList(prev, deduped) ? prev : deduped));
       setLoading(false);
       return;
     }
@@ -697,7 +733,8 @@ export default function GraphView() {
       setLoading(true);
       try {
         const data = await todosApi.list(groupId);
-        setTodos(dedupeGraphTodos(data.filter((t) => !t.deleted_at)));
+        const deduped = dedupeGraphTodos(data.filter((t) => !t.deleted_at));
+        setTodos((prev) => (sameTodoList(prev, deduped) ? prev : deduped));
       } catch {
         setTodos([]);
         toast.error("Failed to load tasks");
@@ -754,7 +791,7 @@ export default function GraphView() {
             }
           }
         });
-        setPositions(updated);
+        setPositions((prev) => (samePositions(prev, updated) ? prev : updated));
         if (dirty) localStorage.setItem(key, JSON.stringify(updated));
         return;
       } catch {
@@ -861,7 +898,10 @@ export default function GraphView() {
         if (remote.updatedAt) {
           localStorage.setItem(`graph-layout-updated-${groupId}`, remote.updatedAt);
         }
-        setPositions((prev) => ({ ...prev, ...remote.positions }));
+        setPositions((prev) => {
+          const merged = { ...prev, ...remote.positions };
+          return samePositions(prev, merged) ? prev : merged;
+        });
       } else if (localUpdated && (!remote.updatedAt || localUpdated > remote.updatedAt)) {
         const localPositions = readLocalGraphPositions(groupId);
         if (localPositions) {
@@ -1313,6 +1353,7 @@ export default function GraphView() {
       fromId: string;
       toId: string;
       points: Array<{ x: number; y: number }>;
+      aabb: { left: number; top: number; right: number; bottom: number };
     }> = [];
     const sides: PortSide[] = PORT_SIDES;
     const usedByNode = new Map<string, Set<PortSide>>();
@@ -1321,6 +1362,28 @@ export default function GraphView() {
       y: number,
       r: { left: number; top: number; right: number; bottom: number }
     ) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+
+    // Two segments can only intersect if their bounding boxes overlap, and a
+    // polyline's own AABB contains every one of its segment AABBs — so
+    // pre-filtering on AABB overlap can never change whether hasCross is
+    // true, only skip candidates that provably can't cross. Same reasoning
+    // applies to obstaclePenalty against a node's rect. This is the same
+    // AABB-proximity idea as movingOverlapArea's PROXIMITY_MARGIN filter,
+    // just exact instead of a margin.
+    const computeAABB = (pts: Array<{ x: number; y: number }>) => {
+      let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+      for (const p of pts) {
+        if (p.x < left) left = p.x;
+        if (p.x > right) right = p.x;
+        if (p.y < top) top = p.y;
+        if (p.y > bottom) bottom = p.y;
+      }
+      return { left, top, right, bottom };
+    };
+    const aabbOverlaps = (
+      a: { left: number; top: number; right: number; bottom: number },
+      b: { left: number; top: number; right: number; bottom: number }
+    ) => a.left <= b.right && a.right >= b.left && a.top <= b.bottom && a.bottom >= b.top;
 
     const orient = (ax: number, ay: number, bx: number, by: number, cx: number, cy: number) =>
       (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
@@ -1480,9 +1543,11 @@ export default function GraphView() {
             pathLength += Math.hypot(b.x - a.x, b.y - a.y);
           }
           const detourPenalty = Math.max(0, pathLength - dist);
+          const candidateAABB = computeAABB(points);
 
           const obstaclePenalty = nodeRects.reduce((acc, r) => {
             if (r.id === edge.fromId || r.id === edge.toId) return acc;
+            if (!aabbOverlaps(candidateAABB, r)) return acc;
             for (let i = 1; i < points.length - 1; i++) {
               if (pointInRect(points[i]!.x, points[i]!.y, r)) return acc + 1;
             }
@@ -1503,6 +1568,7 @@ export default function GraphView() {
                   s.toId === edge.fromId ||
                   s.toId === edge.toId;
                 if (sharesEndpoint) return acc;
+                if (!aabbOverlaps(candidateAABB, s.aabb)) return acc;
                 let hasCross = false;
                 for (let i = 0; i < points.length - 1 && !hasCross; i++) {
                   const a = points[i]!;
@@ -1587,15 +1653,17 @@ export default function GraphView() {
       fromUsed.add(best.from.side);
       toUsed.add(best.to.side);
       const bestCurve = curvePath(best.from, best.to, 0);
+      const bestPoints = sampleCurvePoints(
+        bestCurve.start,
+        bestCurve.c1,
+        bestCurve.c2,
+        bestCurve.end
+      );
       assignedCurves.push({
         fromId: edge.fromId,
         toId: edge.toId,
-        points: sampleCurvePoints(
-          bestCurve.start,
-          bestCurve.c1,
-          bestCurve.c2,
-          bestCurve.end
-        ),
+        points: bestPoints,
+        aabb: computeAABB(bestPoints),
       });
     }
 

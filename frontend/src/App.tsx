@@ -1,10 +1,12 @@
 import { useApp } from "./context/useApp";
-import AuthScreen from "./components/AuthScreen";
 import PasscodeLockScreen from "./components/PasscodeLockScreen";
 import { Keyboard, Menu } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo } from "react";
 import { formatShortcutBinding, shortcutMatchesEvent } from "./utils/shortcuts";
 
+// Lazy: pulls in AuthScreen.module.css (12.8KB) + ProfileButton, which every
+// already-signed-in session downloaded and never used.
+const AuthScreen = lazy(() => import("./components/AuthScreen"));
 const Sidebar = lazy(() => import("./components/Sidebar"));
 const TodoList = lazy(() => import("./components/TodoList"));
 const TrashView = lazy(() => import("./components/TrashView"));
@@ -195,7 +197,21 @@ export default function App() {
   }
 
   if (syncEnabled && !session) {
-    return <AuthScreen />;
+    return (
+      <Suspense
+        fallback={
+          <div className="h-screen flex items-center justify-center">
+            <div className="flex flex-col items-center gap-4 animate-pulse-soft">
+              <div className="w-12 h-12 rounded-2xl bg-indigo-500/20 flex items-center justify-center">
+                <div className="w-6 h-6 rounded-lg bg-indigo-500 animate-check-bounce" />
+              </div>
+            </div>
+          </div>
+        }
+      >
+        <AuthScreen />
+      </Suspense>
+    );
   }
 
   if (passcodeLocked) {

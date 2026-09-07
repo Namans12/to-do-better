@@ -67,4 +67,20 @@ export default defineConfig({
       },
     },
   },
+  // `npm run preview` serves the production build; without its own proxy it
+  // can't reach the local REST backend, so profiling/QA against a real build
+  // had to fall back to the dev server (which is much slower).
+  preview: {
+    port: 4173,
+    proxy: {
+      "/api": {
+        target: "http://localhost:8080",
+        changeOrigin: true,
+      },
+      "/health": {
+        target: "http://localhost:8080",
+        changeOrigin: true,
+      },
+    },
+  },
 });

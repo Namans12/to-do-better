@@ -182,7 +182,11 @@
 
 /* h1 typography */
 .titleSection h1 {
-  font-family: var(--font-instrument-sans), 'Instrument Sans', sans-serif;
+  /* Was `var(--font-instrument-sans), 'Instrument Sans', sans-serif` — the
+     CSS var is never defined anywhere in the codebase, and Instrument Sans
+     was this rule's only consumer, so it's no longer loaded in index.html.
+     Falls back to the app's normal Inter stack instead of generic sans. */
+  font-family: "Inter", system-ui, -apple-system, sans-serif;
   font-optical-sizing: auto;
   font-weight: 700;
   font-style: normal;

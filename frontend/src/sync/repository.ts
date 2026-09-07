@@ -2448,6 +2448,10 @@ export const syncedConnectionsApi = {
         const snapshot = await getSnapshot();
         const todo = snapshot.todos.find((item) => item.id === todoId);
         if (!todo) throw new Error("Task not found.");
+        // Captured so the caller (GraphView) can merge the result straight
+        // into state instead of doing a full connections.list() refetch just
+        // to pick up the one connection that changed.
+        let updatedConnection: Connection | null = null;
         await mutateSnapshot((draft) => {
           draft.connections = draft.connections.map((connection) => {
             if (connection.id !== connectionId) return connection;
@@ -2497,14 +2501,18 @@ export const syncedConnectionsApi = {
               position: insertPosition,
             };
             const itemsNext = [...shifted, nextItem].sort((a, b) => a.position - b.position);
-            return {
+            const next = {
               ...connection,
               items: itemsNext,
               progress: buildConnectionProgress(connection.kind, itemsNext),
               is_fully_complete: itemsNext.length > 0 && itemsNext.every((item) => item.is_completed === 1),
             };
+            updatedConnection = next;
+            return next;
           });
         });
+        if (!updatedConnection) throw new Error("Connection not found.");
+        return updatedConnection;
       },
       async () => {
         const snapshot = await getSnapshot();
@@ -2513,6 +2521,7 @@ export const syncedConnectionsApi = {
         if (snapshot.connections.some((connection) => connection.items.some((item) => item.todo_id === todoId))) {
           throw new Error("This task is already in another connection.");
         }
+        let updatedConnection: Connection | null = null;
         await mutateSnapshot((draft) => {
           draft.connections = draft.connections.map((connection) => {
             if (connection.id !== connectionId) return connection;
@@ -2564,17 +2573,21 @@ export const syncedConnectionsApi = {
                 position: insertPosition,
               },
             ].sort((a, b) => a.position - b.position);
-            return {
+            const next = {
               ...connection,
               items: itemsNext,
               progress: buildConnectionProgress(connection.kind, itemsNext),
             };
+            updatedConnection = next;
+            return next;
           });
         });
         await queueOperation({
           kind: "connection.addItem",
           payload: { connectionId, todoId, parentTodoId: parentTodoId ?? null },
         });
+        if (!updatedConnection) throw new Error("Connection not found.");
+        return updatedConnection;
       }
     ),
   merge: async (fromTodoId: string, toTodoId: string) =>

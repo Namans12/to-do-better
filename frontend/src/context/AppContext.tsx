@@ -12,22 +12,54 @@ import { App as CapacitorApp } from "@capacitor/app";
 import type { Session } from "@supabase/supabase-js";
 import type { AppSettings, Group, Todo, Connection, View } from "../types";
 import { groupsApi, todosApi, connectionsApi } from "../api/client";
-import {
-  getSyncSession,
-  handleAuthRedirect,
-  onSyncAuthStateChange,
-  signInWithEmailPassword,
-  signOutSync,
-  signUpWithEmailPassword,
-} from "../sync/auth";
 import { isSupabaseSyncEnabled, syncDebugEnabled } from "../sync/config";
-import {
-  flushPendingOperations,
-  primeSyncState,
-  readSyncedSnapshot,
-  setSyncSession,
-  subscribeToRealtime,
-} from "../sync/repository";
+
+// sync/auth.ts and sync/repository.ts both statically import
+// @supabase/supabase-js (166KB) — used to be pulled in eagerly via these two
+// static imports even for signed-out/REST visitors. Deferred behind cached
+// dynamic imports so the chunk downloads only once actually needed; every
+// function below preserves its original name/signature so call sites read
+// exactly as before (see the ones marked "now async" for the few that
+// weren't already awaited).
+type AuthModule = typeof import("../sync/auth");
+type RepositoryModule = typeof import("../sync/repository");
+let authModulePromise: Promise<AuthModule> | null = null;
+let repositoryModulePromise: Promise<RepositoryModule> | null = null;
+const loadAuthModule = () => (authModulePromise ??= import("../sync/auth"));
+const loadRepositoryModule = () => (repositoryModulePromise ??= import("../sync/repository"));
+
+const getSyncSession: AuthModule["getSyncSession"] = async (...args) =>
+  (await loadAuthModule()).getSyncSession(...args);
+const handleAuthRedirect: AuthModule["handleAuthRedirect"] = async (...args) =>
+  (await loadAuthModule()).handleAuthRedirect(...args);
+const signInWithEmailPassword: AuthModule["signInWithEmailPassword"] = async (...args) =>
+  (await loadAuthModule()).signInWithEmailPassword(...args);
+const signOutSync: AuthModule["signOutSync"] = async (...args) =>
+  (await loadAuthModule()).signOutSync(...args);
+const signUpWithEmailPassword: AuthModule["signUpWithEmailPassword"] = async (...args) =>
+  (await loadAuthModule()).signUpWithEmailPassword(...args);
+// Was synchronous (returns a subscription immediately) — now async, so its
+// one call site awaits it instead of assigning the subscription directly.
+const onSyncAuthStateChange = async (...args: Parameters<AuthModule["onSyncAuthStateChange"]>) =>
+  (await loadAuthModule()).onSyncAuthStateChange(...args);
+
+const primeSyncState: RepositoryModule["primeSyncState"] = async (...args) =>
+  (await loadRepositoryModule()).primeSyncState(...args);
+const readSyncedSnapshot: RepositoryModule["readSyncedSnapshot"] = async (...args) =>
+  (await loadRepositoryModule()).readSyncedSnapshot(...args);
+// Was synchronous (sets a module-level variable) — now async; every call
+// site already sits inside an async function alongside other now-async
+// sync calls, so adding `await` there preserves the same before-the-next-
+// line-runs ordering guarantee it had when it was synchronous.
+const setSyncSession = async (...args: Parameters<RepositoryModule["setSyncSession"]>) =>
+  (await loadRepositoryModule()).setSyncSession(...args);
+// Was synchronous (returns an unsubscribe function immediately) — its one
+// call site (a useEffect returning that function as cleanup) is restructured
+// to await it and guard against unmounting before it resolves.
+const subscribeToRealtime = async (...args: Parameters<RepositoryModule["subscribeToRealtime"]>) =>
+  (await loadRepositoryModule()).subscribeToRealtime(...args);
+const flushPendingOperations: RepositoryModule["flushPendingOperations"] = async (...args) =>
+  (await loadRepositoryModule()).flushPendingOperations(...args);
 import {
   clearStoredPasscode,
   hashPasscode,
@@ -89,6 +121,7 @@ interface AppContextType extends AppState {
   refreshGroups: () => Promise<void>;
   refreshTodos: () => Promise<void>;
   refreshConnections: () => Promise<void>;
+  applyConnectionUpsert: (connection: Connection, replacesIds?: string[]) => void;
   ensureAllTodosLoaded: () => Promise<Todo[]>;
   setSidebarOpen: (open: boolean) => void;
   stopReminderAlarm: () => Promise<void>;
@@ -421,6 +454,31 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  // create/addItem/merge already return the connection the server/local
+  // snapshot just produced — merging it directly here means the caller (e.g.
+  // GraphView drawing the new edge) doesn't have to wait on a second,
+  // redundant connections.list() round trip just to see its own change.
+  // `replacesIds` covers merge: it deletes one of the two source connections
+  // server-side and keeps the other's id, so the now-stale entry (whichever
+  // id isn't the surviving one) must be dropped, not left as a ghost with
+  // pre-merge items.
+  const applyConnectionUpsert = useCallback(
+    (connection: Connection, replacesIds: string[] = []) => {
+      setState((s) => {
+        const withoutStale = replacesIds.length
+          ? s.connections.filter((c) => c.id === connection.id || !replacesIds.includes(c.id))
+          : s.connections;
+        const index = withoutStale.findIndex((c) => c.id === connection.id);
+        const connections =
+          index >= 0
+            ? withoutStale.map((c) => (c.id === connection.id ? connection : c))
+            : [...withoutStale, connection];
+        return { ...s, connections };
+      });
+    },
+    []
+  );
+
   const hydrateFromSyncSnapshot = useCallback(async () => {
     if (!isSupabaseSyncEnabled || !stateRef.current.session) return;
     const snapshot = await readSyncedSnapshot();
@@ -471,7 +529,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           });
 
           try {
-            setSyncSession(session);
+            await setSyncSession(session);
             if (!session) {
               todosCacheRef.current = {};
               setState((s) => ({
@@ -697,7 +755,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const signOutSession = useCallback(async () => {
     if (!isSupabaseSyncEnabled) return;
     await signOutSync();
-    setSyncSession(null);
+    await setSyncSession(null);
     todosCacheRef.current = {};
     setState((s) => ({
       ...s,
@@ -930,11 +988,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const initSync = async () => {
       await scheduleSyncBootstrap("initial");
       if (cancelled) return;
-      subscription = onSyncAuthStateChange((event, session) => {
+      const nextSubscription = await onSyncAuthStateChange((event, session) => {
         if (cancelled || event === "INITIAL_SESSION") return;
         debugSyncLog("auth:event", { event, hasSession: !!session });
         void scheduleSyncBootstrap(`auth:${event}`, session);
       });
+      if (cancelled) {
+        nextSubscription.unsubscribe();
+        return;
+      }
+      subscription = nextSubscription;
     };
 
     void initSync();
@@ -1114,9 +1177,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!isSupabaseSyncEnabled || !state.authReady || state.loading || !state.session) return;
-    return subscribeToRealtime(() => {
+    // subscribeToRealtime is now async (deferred sync-repository import), so
+    // it can no longer be returned directly as the effect's cleanup — set up
+    // the subscription once it resolves, guarding against the effect having
+    // already been cleaned up (deps changed / unmount) in the meantime.
+    let cancelled = false;
+    let unsubscribe: (() => void) | null = null;
+    void subscribeToRealtime(() => {
       scheduleSyncHydration();
+    }).then((unsub) => {
+      if (cancelled) {
+        unsub();
+        return;
+      }
+      unsubscribe = unsub;
     });
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
   }, [state.authReady, state.loading, state.session, scheduleSyncHydration]);
 
   useEffect(() => {
@@ -1178,6 +1257,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       refreshGroups,
       refreshTodos,
       refreshConnections,
+      applyConnectionUpsert,
       ensureAllTodosLoaded,
       setSidebarOpen,
       stopReminderAlarm,
@@ -1205,6 +1285,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       refreshGroups,
       refreshTodos,
       refreshConnections,
+      applyConnectionUpsert,
       ensureAllTodosLoaded,
       setSidebarOpen,
       stopReminderAlarm,

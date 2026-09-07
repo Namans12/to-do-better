@@ -553,8 +553,16 @@ function buildAutoLayout(
 /* ─── Component ────────────────────────────────────── */
 
 export default function GraphView() {
-  const { groups, todos: syncedTodos, connections, refreshConnections, refreshTodos, selectedGroupId, settings } =
-    useApp();
+  const {
+    groups,
+    todos: syncedTodos,
+    connections,
+    refreshConnections,
+    applyConnectionUpsert,
+    refreshTodos,
+    selectedGroupId,
+    settings,
+  } = useApp();
   const [groupId, setGroupId] = useState<string | null>(selectedGroupId);
   const [todos, setTodos] = useState<Todo[]>([]);
   const [positions, setPositions] = useState<Record<string, NodePosition>>({});
@@ -1668,7 +1676,11 @@ export default function GraphView() {
     }
 
     return map;
-  }, [groupEdges, positions, todos, draggingNode]);
+    // nodeRects/getNodeHeightForId: port Y-position depends on node height
+    // (getPort -> getPortAt), which changes when a task's notes are
+    // expanded/collapsed in-graph — without these, edges stayed pinned to
+    // the pre-expand port position until something else forced a recompute.
+  }, [groupEdges, positions, todos, draggingNode, nodeRects, getNodeHeightForId]);
 
   const portFillByKey = useMemo(() => {
     const map = new Map<string, string>();
@@ -2314,29 +2326,29 @@ export default function GraphView() {
       const toConn = toConns[0];
 
       if (fromConn && !toConn) {
-        await connectionsApi.addItem(fromConn.id, toId, fromConn.kind === "branch" ? fromId : undefined);
-        queueGraphRefresh({ connections: true });
+        const updated = await connectionsApi.addItem(fromConn.id, toId, fromConn.kind === "branch" ? fromId : undefined);
+        applyConnectionUpsert(updated);
         toast.success("Connected!");
         return;
       }
 
       if (!fromConn && toConn) {
-        await connectionsApi.addItem(toConn.id, fromId, toConn.kind === "branch" ? toId : undefined);
-        queueGraphRefresh({ connections: true });
+        const updated = await connectionsApi.addItem(toConn.id, fromId, toConn.kind === "branch" ? toId : undefined);
+        applyConnectionUpsert(updated);
         toast.success("Connected!");
         return;
       }
 
       if (!fromConn && !toConn) {
-        await connectionsApi.create([fromId, toId]);
-        queueGraphRefresh({ connections: true });
+        const created = await connectionsApi.create([fromId, toId]);
+        applyConnectionUpsert(created);
         toast.success("Connected!");
         return;
       }
 
       if (fromConn && toConn && fromConn.id !== toConn.id) {
-        await connectionsApi.merge(fromId, toId);
-        queueGraphRefresh({ connections: true });
+        const merged = await connectionsApi.merge(fromId, toId);
+        applyConnectionUpsert(merged, [fromConn.id, toConn.id]);
         toast.success("Connections merged");
         return;
       }

@@ -17,11 +17,19 @@ import toast from "react-hot-toast";
 import EmptyState from "./EmptyState";
 import { getActionErrorMessage } from "../utils/errors";
 
+// Module-level, not component state: TrashView fully unmounts every time the
+// user navigates away (App.tsx swaps views via a boolean conditional, not
+// visibility), so this is what survives the round trip. Shows the last known
+// trash contents instantly on revisit instead of a blank spinner while
+// `load()` quietly refreshes in the background — this is the part of
+// "switching menus feels slow" that was Trash-specific.
+let trashCache: { todos: TrashItem[]; groups: TrashGroup[] } | null = null;
+
 export default function TrashView() {
   const { refreshGroups, refreshTodos, refreshConnections } = useApp();
-  const [items, setItems] = useState<TrashItem[]>([]);
-  const [trashedGroups, setTrashedGroups] = useState<TrashGroup[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [items, setItems] = useState<TrashItem[]>(() => trashCache?.todos ?? []);
+  const [trashedGroups, setTrashedGroups] = useState<TrashGroup[]>(() => trashCache?.groups ?? []);
+  const [loading, setLoading] = useState(() => trashCache === null);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
   const groupedItems = useMemo(() => {
@@ -62,6 +70,7 @@ export default function TrashView() {
   const load = useCallback(async () => {
     try {
       const data = await trashApi.list();
+      trashCache = { todos: data.todos, groups: data.groups };
       setItems(data.todos);
       setTrashedGroups(data.groups);
     } catch (error) {

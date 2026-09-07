@@ -444,30 +444,37 @@ export default function TodoList() {
       toast.error("Reminder time must be in the future");
       return;
     }
+    const descriptionToSave = newDescription.trim() || undefined;
+    const highPriorityToSave = newHighPriority;
+
+    // Reset and refocus immediately instead of waiting on the network round
+    // trip first — previously the form only cleared after `await
+    // todosApi.create` resolved, so pressing Enter to add the next task felt
+    // blocked for the duration of the request, and typing ahead while it was
+    // in flight would get wiped out the instant it resolved.
+    setNewTitle("");
+    setNewDescription("");
+    setNewHighPriority(false);
+    setEnableReminder(false);
+    setNewReminderDate("");
+    setNewReminderTime("");
+    setShowDescField(false);
+    requestAnimationFrame(() => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    });
+
     try {
-      await todosApi.create(
-        selectedGroupId,
-        title,
-        newDescription.trim() || undefined,
-        {
-          high_priority: newHighPriority,
-          reminder_at: reminderAt,
-        }
-      );
-      setNewTitle("");
-      setNewDescription("");
-      setNewHighPriority(false);
-      setEnableReminder(false);
-      setNewReminderDate("");
-      setNewReminderTime("");
-      setShowDescField(false);
-      await refreshTodos();
-      requestAnimationFrame(() => {
-        inputRef.current?.focus();
-        inputRef.current?.select();
+      await todosApi.create(selectedGroupId, title, descriptionToSave, {
+        high_priority: highPriorityToSave,
+        reminder_at: reminderAt,
       });
+      await refreshTodos();
     } catch (e: unknown) {
       toast.error(getActionErrorMessage("create the task", e));
+      // Put the title back so it's not lost — but only if the user hasn't
+      // already started typing something else in the meantime.
+      setNewTitle((current) => current || title);
     }
   };
 

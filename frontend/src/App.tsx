@@ -4,18 +4,57 @@ import { Keyboard, Menu } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo } from "react";
 import { formatShortcutBinding, shortcutMatchesEvent } from "./utils/shortcuts";
 
+// Each view's dynamic import is named so it can also be called directly (see
+// the idle-time prefetch effect below) without duplicating the module
+// specifier — the loader caches an already-fetched module, so calling the
+// same import() again for the real lazy() render is instant, not a re-fetch.
+
 // Lazy: pulls in AuthScreen.module.css (12.8KB) + ProfileButton, which every
 // already-signed-in session downloaded and never used.
-const AuthScreen = lazy(() => import("./components/AuthScreen"));
-const Sidebar = lazy(() => import("./components/Sidebar"));
-const TodoList = lazy(() => import("./components/TodoList"));
-const TrashView = lazy(() => import("./components/TrashView"));
-const ConnectionView = lazy(() => import("./components/ConnectionView"));
-const SearchView = lazy(() => import("./components/SearchView"));
-const GraphView = lazy(() => import("./components/GraphView"));
-const ReminderView = lazy(() => import("./components/ReminderView"));
-const ReminderAlarmModal = lazy(() => import("./components/ReminderAlarmModal"));
-const SettingsView = lazy(() => import("./components/SettingsView"));
+const importAuthScreen = () => import("./components/AuthScreen");
+const importSidebar = () => import("./components/Sidebar");
+const importTodoList = () => import("./components/TodoList");
+const importTrashView = () => import("./components/TrashView");
+const importConnectionView = () => import("./components/ConnectionView");
+const importSearchView = () => import("./components/SearchView");
+const importGraphView = () => import("./components/GraphView");
+const importReminderView = () => import("./components/ReminderView");
+const importReminderAlarmModal = () => import("./components/ReminderAlarmModal");
+const importSettingsView = () => import("./components/SettingsView");
+
+const AuthScreen = lazy(importAuthScreen);
+const Sidebar = lazy(importSidebar);
+const TodoList = lazy(importTodoList);
+const TrashView = lazy(importTrashView);
+const ConnectionView = lazy(importConnectionView);
+const SearchView = lazy(importSearchView);
+const GraphView = lazy(importGraphView);
+const ReminderView = lazy(importReminderView);
+const ReminderAlarmModal = lazy(importReminderAlarmModal);
+const SettingsView = lazy(importSettingsView);
+
+// Every first visit to a view this session pays its JS-chunk download cost
+// (e.g. SettingsView ~23.5KB) since none of this was prefetched before. Warm
+// the module cache for the sidebar-nav views once the browser is idle after
+// first paint, so switching between them later resolves instantly instead of
+// showing the Suspense fallback while it downloads.
+// GraphView is deliberately excluded: it statically imports sync/graphLayout,
+// which statically imports @supabase/supabase-js (166KB) regardless of REST
+// vs. sync mode — prefetching it here would make every visitor download that
+// even if they never open GraphPlan. It stays purely on-demand.
+const prefetchRemainingViews = () => {
+  for (const importView of [
+    importSidebar,
+    importTodoList,
+    importTrashView,
+    importConnectionView,
+    importSearchView,
+    importReminderView,
+    importSettingsView,
+  ]) {
+    void importView().catch(() => undefined);
+  }
+};
 
 const SHORTCUT_ACTIONS = [
   ["search", "Open Search"],
@@ -47,6 +86,13 @@ export default function App() {
     syncEnabled,
     passcodeLocked,
   } = useApp();
+
+  useEffect(() => {
+    const ric = window.requestIdleCallback ?? ((cb: () => void) => window.setTimeout(cb, 1500));
+    const cic = window.cancelIdleCallback ?? window.clearTimeout;
+    const handle = ric(prefetchRemainingViews);
+    return () => cic(handle as number);
+  }, []);
 
   useEffect(() => {
     if (!settings.showShortcutHintsOnStart) return;

@@ -12,16 +12,35 @@ import type {
   BackupTaskPreview,
 } from "../types";
 import { isSupabaseSyncEnabled } from "../sync/config";
-import {
-  syncedActivityApi,
-  syncedConnectionsApi,
-  syncedGroupsApi,
-  syncedSearchApi,
-  syncedTodosApi,
-  syncedTrashApi,
-} from "../sync/repository";
 
 const BASE = "/api";
+
+// The sync repository (and, transitively, @supabase/supabase-js — 166KB) used
+// to be a static import here, which put it in the eager bundle for every
+// visitor regardless of whether they're signed in yet. It's only actually
+// needed once a call is made through one of the synced*Api objects below, so
+// resolve it via a cached dynamic import instead: the first real call pays
+// one extra microtask + chunk fetch, every call after reuses the same
+// resolved module. REST-mode users never trigger this import at all.
+type SyncRepositoryModule = typeof import("../sync/repository");
+let syncRepositoryPromise: Promise<SyncRepositoryModule> | null = null;
+function loadSyncRepository() {
+  return (syncRepositoryPromise ??= import("../sync/repository"));
+}
+
+function lazySyncedApi<T extends Record<string, (...args: any[]) => Promise<any>>>(
+  pick: (repo: SyncRepositoryModule) => T
+): T {
+  return new Proxy(
+    {},
+    {
+      get(_target, prop: string) {
+        return (...args: unknown[]) =>
+          loadSyncRepository().then((repo) => (pick(repo)[prop] as (...a: unknown[]) => Promise<unknown>)(...args));
+      },
+    }
+  ) as T;
+}
 
 function ensureRestOnlyFeatureAvailable(featureName: string) {
   if (!isSupabaseSyncEnabled) return;
@@ -161,7 +180,7 @@ const restConnectionsApi = {
       body: JSON.stringify(data),
     }),
   addItem: (connectionId: string, todoId: string, parentTodoId?: string | null) =>
-    request<void>(`/connections/${connectionId}/items`, {
+    request<Connection>(`/connections/${connectionId}/items`, {
       method: "POST",
       body: JSON.stringify({ todoId, parentTodoId }),
     }),
@@ -244,12 +263,24 @@ const restActivityApi = {
     request<ActivityLog[]>(`/activity/${entityType}/${entityId}?limit=${limit}`),
 };
 
-export const groupsApi = isSupabaseSyncEnabled ? syncedGroupsApi : restGroupsApi;
-export const todosApi = isSupabaseSyncEnabled ? syncedTodosApi : restTodosApi;
-export const connectionsApi = isSupabaseSyncEnabled ? syncedConnectionsApi : restConnectionsApi;
-export const searchApi = isSupabaseSyncEnabled ? syncedSearchApi : restSearchApi;
-export const trashApi = isSupabaseSyncEnabled ? syncedTrashApi : restTrashApi;
-export const activityApi = isSupabaseSyncEnabled ? syncedActivityApi : restActivityApi;
+export const groupsApi = isSupabaseSyncEnabled
+  ? lazySyncedApi((r) => r.syncedGroupsApi)
+  : restGroupsApi;
+export const todosApi = isSupabaseSyncEnabled
+  ? lazySyncedApi((r) => r.syncedTodosApi)
+  : restTodosApi;
+export const connectionsApi = isSupabaseSyncEnabled
+  ? lazySyncedApi((r) => r.syncedConnectionsApi)
+  : restConnectionsApi;
+export const searchApi = isSupabaseSyncEnabled
+  ? lazySyncedApi((r) => r.syncedSearchApi)
+  : restSearchApi;
+export const trashApi = isSupabaseSyncEnabled
+  ? lazySyncedApi((r) => r.syncedTrashApi)
+  : restTrashApi;
+export const activityApi = isSupabaseSyncEnabled
+  ? lazySyncedApi((r) => r.syncedActivityApi)
+  : restActivityApi;
 
 export const backupsApi = {
   list: () => {

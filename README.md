@@ -1,104 +1,62 @@
-# Nodes To-Do — Better (Dupe of [nodes-todo](https://github.com/Namans12/nodes-todo))
+# Nodes To-Do
 
-Third and furthest generation of **[`nodes-todo`](https://github.com/Namans12/nodes-todo)**, copied 2026-03-24. Takes the offline node-graph to-do app and adds Supabase auth and cloud sync, an Android build via Capacitor, a desktop build via Tauri, and Playwright end-to-end tests.
+A to-do app where tasks link to each other like nodes in a graph. Connect the steps of a bigger piece of work, see what is next, and watch the progress as you complete them.
 
-> ### This is the most complete version in the family
->
-> `nodes-todo` → [`to-do-updated`](https://github.com/Namans12/to-do-updated) → **`to-do-better`**
->
-> It contains **100% of `to-do-updated`'s files** plus 123 more. If you are picking one repo from this family to continue, pick this one.
+It works offline, syncs between devices through Supabase if you want it to, and runs in the browser, on Android and on the desktop.
 
-## What this repo is
+## Features
 
-Same core product: an offline-first to-do app whose tasks link to each other as nodes in a graph, where completing connected items drives progress on the parent. For the data model and API surface, see the **[canonical README in `nodes-todo`](https://github.com/Namans12/nodes-todo#readme)**.
+- **Groups** for your tasks, such as "Office" and "Home"
+- **Connections** between tasks: a sequence, dependencies (one step unlocks the next), a branching tree, or simply related
+- **GraphPlan**, a canvas where you drag tasks around and draw connections between them
+- **Agenda and reminders**, including tasks that repeat daily, weekly or monthly
+- **Search** by text, group, status, priority, reminder and connection type
+- **Trash** that keeps deleted items for 30 days
+- **Passcode lock** and customizable keyboard shortcuts
+- **Backups and templates** in local mode
 
-What changed here is reach — the app stopped being local-only and grew real deployment targets.
+[`docs/product-spec.md`](docs/product-spec.md) describes how each part behaves.
 
-## What this generation adds
+## Two ways to run it
 
-### Authentication and cloud sync
-
-Supabase-backed. Full offline-first behaviour is retained; the cloud is additive rather than required.
-
-| File | original | here | Δ |
-|---|---|---|---|
-| `frontend/src/sync/repository.ts` | 1789 | 2835 | **+1046** |
-| `frontend/src/sync/auth.ts` | 40 | 154 | +114 |
-| `frontend/src/components/AuthScreen.tsx` | 127 | 240 | +113 |
-
-A `supabase/` directory at the repo root holds the project configuration.
-
-### Native wrappers
-
-| Target | Path | Notes |
+| | Cloud mode | Local mode |
 |---|---|---|
-| Android | `frontend/android/` | Capacitor — app id `com.namans.todo`, app name "Nodes To-Do", `androidScheme: https` |
-| Desktop | `frontend/src-tauri/` | Tauri shell |
+| Data | Your Supabase project, plus a copy on each device | An SQLite file on this computer |
+| Account | Email and password | None |
+| Several devices | Yes, live | Only on your own network, if you allow it |
+| Works offline | Yes, changes sync later | Always |
+| Needs | The frontend only | The frontend and the backend in `app/` |
 
-Config in [`frontend/capacitor.config.ts`](frontend/capacitor.config.ts); rationale in [`docs/native-wrappers.md`](docs/native-wrappers.md).
+The frontend uses cloud mode when `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` are set, and local mode otherwise.
 
-### End-to-end testing
+## Getting started
 
-Playwright, with two configurations — `playwright.config.ts` for the local build and `playwright.supabase.config.ts` for the synced build. Specs live in `frontend/e2e/`.
-
-### Continued graph work
-
-| File | `to-do-updated` | here | Δ |
-|---|---|---|---|
-| `frontend/src/components/GraphView.tsx` | 2784 | 3453 | +669 |
-| `frontend/src/context/AppContext.tsx` | 905 | 1194 | +289 |
-| `app/src/routes/connections.ts` | 1228 | 1513 | +285 |
-| `frontend/src/components/ConnectionView.tsx` | 601 | 771 | +170 |
-| `app/src/tests/connections.test.ts` | 1280 | 1444 | +164 |
-
-### Documentation
-
-New under `docs/`:
-
-- [`product-spec.md`](docs/product-spec.md) — replaces the `SPEC.md` dropped in the previous generation
-- [`live-sync-pwa.md`](docs/live-sync-pwa.md) — sync and PWA design
-- [`native-wrappers.md`](docs/native-wrappers.md) — Capacitor and Tauri setup
-- [`typescript-audit-2026-03-24.md`](docs/typescript-audit-2026-03-24.md) — codebase audit
-- [`rules.md`](docs/rules.md) — project conventions
-
-## Tech Stack
-
-**Backend** — Node.js · TypeScript (strict) · Hono 4 · SQLite via `better-sqlite3` · Drizzle ORM · Vitest · port `8080`
-
-**Frontend** — React 19 · Vite 6 · Tailwind 3.4 · Framer Motion · Lucide · react-hot-toast
-
-**Sync / auth** — Supabase
-
-**Packaging** — Capacitor (Android) · Tauri (desktop)
-
-**Testing** — Vitest (unit) · Playwright (E2E) · GitHub Actions runs the unit tests, builds and a vulnerability check on every pull request
-
-## Prerequisites
-
-- Node.js LTS and npm
-- A Supabase project, if you want auth and sync — copy `frontend/.env.example` to `.env` and fill it in
-- Android Studio + JDK, only for the Android build
-- Rust toolchain, only for the Tauri build
-
-## Installation
+You need a current Node.js LTS version with npm.
 
 ```bash
 git clone https://github.com/Namans12/to-do-better.git
 cd to-do-better
-
-cd app && npm install && npm run db:migrate
-cd ../frontend && npm install
-cp .env.example .env      # add Supabase credentials, or skip for offline-only
 ```
 
-## Usage
+### Local mode
+
+In one terminal, start the backend. It creates its database on first start.
 
 ```bash
-cd app && npm run dev        # API on :8080
-cd frontend && npm run dev   # UI
+cd app
+npm install
+npm run dev
 ```
 
-The API has no login, so it only accepts connections from this computer. To use local mode from another device, you have to opt in, and only on a network you trust: anyone on it can then read and change your tasks.
+In a second one, start the app and open http://localhost:3000.
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+The backend has no login, so it only accepts connections from this computer. To use local mode from another device, you have to opt in, and only on a network you trust: anyone on it can then read and change your tasks.
 
 ```bash
 cd app && NODES_ALLOWED_HOSTS=192.168.1.5 npm run dev   # this computer's address on your network
@@ -111,60 +69,77 @@ cd frontend && npm run dev:host                         # then open http://192.1
 | `NODES_HOST` | `127.0.0.1` | Address to listen on. Only needed to reach port 8080 directly from another device |
 | `NODES_DATA_DIR` | `app/data` | Folder for the database, backups and templates |
 
-### Android
+### Cloud mode
+
+1. In Supabase, open **SQL Editor** and run [`supabase/schema.sql`](supabase/schema.sql). It is safe to run again after an update.
+2. Under **Authentication → Users**, add a user with an email and password. The app has no sign-up screen.
+3. Under **Authentication → URL Configuration**, add the address of your website and `com.namans.todo://auth/callback` (for the Android and desktop apps) to the redirect URLs.
+4. Copy `frontend/.env.example` to `frontend/.env` and fill in your project's URL and anon key. The anon key is meant to be public; never put the service role key there.
+5. Run `npm install` and `npm run dev` in `frontend/`.
+
+[`docs/live-sync-pwa.md`](docs/live-sync-pwa.md) explains how syncing works.
+
+## Android and desktop
+
+Both wrap the same frontend. Set up `frontend/.env` first, because its values are built into the app. [`docs/native-wrappers.md`](docs/native-wrappers.md) has the details.
+
+**Android** needs Android Studio:
 
 ```bash
 cd frontend
-npm run build
-npx cap sync android
-npx cap open android
+npm install
+npm run android:sync
+npm run android:open
 ```
 
-### Desktop
+**Desktop** needs the Rust toolchain:
 
 ```bash
 cd frontend
-npm run tauri dev
+npm install
+npm run desktop:dev
 ```
 
-### Tests
+## Tests
 
 ```bash
-cd app && npm test                              # backend unit tests
-cd frontend && npm test                         # sync unit tests
-cd frontend && npx playwright test              # E2E, local
-cd frontend && npx playwright test -c playwright.supabase.config.ts   # E2E, synced
+cd app && npm test                      # backend
+cd frontend && npm test                 # cloud sync, sign-in links, passcode
+cd frontend && npm run test:e2e         # the app in a browser, local mode
+cd frontend && npm run test:e2e:supabase   # the sign-in screen, cloud mode
 ```
 
-## Branches
+The browser tests need `npx playwright install chromium` once, and ports 3000 and 8080 free. They use a temporary database, never yours.
 
-`master` is the only long-lived branch. The former `best` branch (2026-05-28) was never merged: it conflicts with `master`, which has since gained its own graph layout sync. Its commit is kept as the tag `archive/best`:
+GitHub runs all of these on every pull request, along with the web build, the Android build and a check for known vulnerabilities.
 
-```bash
-git diff master...archive/best
+## How it is built
+
+- **Frontend:** React 19, TypeScript, Vite, Tailwind CSS
+- **Backend (local mode):** Hono, SQLite, Drizzle ORM
+- **Cloud mode:** Supabase (sign-in, Postgres, live updates)
+- **Apps:** Capacitor for Android, Tauri for the desktop
+
 ```
-
-## Project Structure
-
-```
-app/                     Hono + SQLite backend (unchanged from the original)
+app/src/                 backend for local mode
+  routes/                one file per part of the API
+  db/                    schema and migrations
 frontend/
-  src/
-    sync/                Supabase sync, auth, repository layer
-    components/          GraphView, TodoList, ConnectionView, AuthScreen, …
-    context/AppContext.tsx
-  android/               Capacitor Android project
-  src-tauri/             Tauri desktop shell
-  e2e/                   Playwright specs
-  capacitor.config.ts
-supabase/                Supabase project config
-docs/                    product spec, sync design, wrappers, audit, rules
+  src/components/        the views; graph/ holds the GraphPlan parts
+  src/context/           the app's state
+  src/sync/              cloud mode: cache, offline queue, live updates
+  e2e/                   browser tests
+  android/, src-tauri/   Android and desktop projects
+supabase/schema.sql      the whole cloud database
+docs/                    product spec, rules, sync and app notes
 ```
 
-## Related Repositories
+The backend's API, all under `/api`:
 
-| Repo | Relationship |
+| Route | Purpose |
 |---|---|
-| [`nodes-todo`](https://github.com/Namans12/nodes-todo) | Original. Cleanest offline-only version; holds the surviving `SPEC.md` |
-| [`nodes-todo-backend`](https://github.com/Namans12/nodes-todo-backend) | The API standalone, with a feature-by-feature history |
-| [`to-do-updated`](https://github.com/Namans12/to-do-updated) | Middle generation — sync and backups, no native wrappers |
+| `/groups`, `/groups/:id/todos` | Groups and the tasks in them |
+| `/todos`, `/todos/batch` | Tasks, one by one or many at once |
+| `/connections` | Connections between tasks |
+| `/search`, `/trash`, `/activity` | Search, deleted items and history |
+| `/backups`, `/templates`, `/sync` | Backups, templates, export and import |

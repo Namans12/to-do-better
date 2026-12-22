@@ -530,3 +530,90 @@ describe("other sync actions", () => {
     expect(server.log.length).toBeLessThan(60);
   });
 });
+
+describe("requests per change", () => {
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 260));
+  const listen = () => {
+    vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    const onInvalidate = vi.fn();
+    repo.subscribeToRealtime(onInvalidate);
+    server.log = [];
+    return onInvalidate;
+  };
+
+  it("creates and edits without downloading everything again", async () => {
+    const { group } = await setup();
+    listen();
+    const todo = await repo.syncedTodosApi.create(group.id, "New");
+    await repo.syncedGroupsApi.create("Home");
+    await settle();
+    expect(server.log).toEqual([
+      "insert todos",
+      "insert activity_logs",
+      "insert groups",
+      "insert activity_logs",
+    ]);
+    await repo.syncedTodosApi.update(todo.id, { description: "edited" });
+    await settle();
+    expect(server.log.filter((entry) => entry === "select groups")).toEqual([]);
+
+    const { activity } = await repo.readSyncedSnapshot();
+    expect(activity.slice(0, 3).map((entry) => entry.action)).toEqual(["updated", "created", "created"]);
+    expect(new Set(activity.map((entry) => entry.id)).size).toBe(activity.length);
+  });
+
+  it("still picks up what another device does, also right after an own change", async () => {
+    const { group, todo } = await setup();
+    const onInvalidate = listen();
+    await repo.syncedTodosApi.create(group.id, "Mine");
+    Object.assign(row("todos", todo.id)!, { description: "theirs", updated_at: serverNow() });
+    server.announce("todos", "UPDATE", row("todos", todo.id)!);
+    await settle();
+    expect(onInvalidate).toHaveBeenCalled();
+    const { todos } = await repo.readSyncedSnapshot();
+    expect(todos.find((item) => item.id === todo.id)?.description).toBe("theirs");
+    expect(todos.some((item) => item.title === "Mine")).toBe(true);
+  });
+
+  it("does not miss a change that arrives while it is downloading", async () => {
+    const { todo } = await setup();
+    listen();
+    const change = (description: string) => {
+      Object.assign(row("todos", todo.id)!, { description, updated_at: serverNow() });
+      server.announce("todos", "UPDATE", row("todos", todo.id)!);
+    };
+    let late = true;
+    server.onRequest = (table) => {
+      if (table !== "activity_logs" || !late) return;
+      late = false;
+      change("second");
+    };
+    change("first");
+    await settle();
+    const { todos } = await repo.readSyncedSnapshot();
+    expect(todos.find((item) => item.id === todo.id)?.description).toBe("second");
+  });
+
+  it("explains a title or name that another device took in the meantime", async () => {
+    const { group, todo } = await setup();
+    server.tables.todos!.push({ ...row("todos", todo.id)!, id: "other", title: "Taken" });
+    server.tables.groups!.push({ ...row("groups", group.id)!, id: "other", name: "Taken" });
+    await expect(repo.syncedTodosApi.create(group.id, "taken")).rejects.toThrow(/already exists in this group/);
+    await expect(repo.syncedGroupsApi.create("taken")).rejects.toThrow(/name already exists/);
+  });
+
+  it("saves only the connection items that moved", async () => {
+    const { group } = await setup();
+    const ids: string[] = [];
+    for (const title of ["A", "B", "C", "D"]) ids.push((await repo.syncedTodosApi.create(group.id, title)).id);
+    const connection = await repo.syncedConnectionsApi.create(ids, "Steps", "sequence");
+    server.log = [];
+    const order = [ids[1]!, ids[0]!, ids[2]!, ids[3]!];
+    await repo.syncedConnectionsApi.reorderItems(connection.id, order);
+    expect(server.log.filter((entry) => entry === "update connection_items")).toHaveLength(2);
+    const positions = server.tables
+      .connection_items!.filter((item) => item.connection_id === connection.id)
+      .sort((a, b) => (a.position as number) - (b.position as number));
+    expect(positions.map((item) => item.todo_id)).toEqual(order);
+  });
+});

@@ -167,8 +167,12 @@ export async function handleAuthRedirect(url: string) {
 
 export async function signOutSync() {
   if (!supabase) return;
-  const { error } = await supabase.auth.signOut();
-  if (error) throw error;
+  // Only this device; the default would sign the user out everywhere.
+  const { error } = await supabase.auth.signOut({ scope: "local" });
+  if (error) {
+    console.warn("Live sync could not sign out.", error);
+    throw new Error("Could not sign out. Check your connection and try again.");
+  }
 }
 
 export function onSyncAuthStateChange(

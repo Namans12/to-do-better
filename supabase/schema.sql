@@ -228,3 +228,24 @@ for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
 drop policy if exists "graph_layouts_delete_own" on public.graph_layouts;
 create policy "graph_layouts_delete_own" on public.graph_layouts
 for delete using (auth.uid() = user_id);
+
+-- Live updates between devices: Supabase only broadcasts changes for tables in
+-- this publication. Safe to re-run, and a no-op where it was enabled by hand.
+do $$
+declare
+  synced_table text;
+begin
+  if not exists (select 1 from pg_publication where pubname = 'supabase_realtime') then
+    create publication supabase_realtime;
+  end if;
+  foreach synced_table in array array['groups', 'todos', 'connections', 'connection_items', 'activity_logs']
+  loop
+    if not exists (
+      select 1 from pg_publication_tables
+      where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = synced_table
+    ) then
+      execute format('alter publication supabase_realtime add table public.%I', synced_table);
+    end if;
+  end loop;
+end;
+$$;

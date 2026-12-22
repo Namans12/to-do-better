@@ -6,6 +6,7 @@ import path from "path";
 import { getDb } from "../db/connection.js";
 import { connectionItems, connections, groups, todos } from "../db/schema.js";
 import { logActivity } from "../lib/activity.js";
+import { dataDir, jsonFilePath } from "../lib/dataDir.js";
 import { MAX_CONNECTION_ITEMS, validateBranchItems } from "./connections.js";
 
 type DbOverride = ReturnType<typeof getDb>;
@@ -44,7 +45,7 @@ interface TemplateFilePayload {
 }
 
 function templatesDir() {
-  return path.join(process.cwd(), "data", "templates");
+  return path.join(dataDir(), "templates");
 }
 
 function ensureTemplatesDir() {
@@ -56,7 +57,7 @@ function ensureTemplatesDir() {
 }
 
 function templatePath(id: string) {
-  return path.join(ensureTemplatesDir(), `${id}.json`);
+  return jsonFilePath(ensureTemplatesDir(), id);
 }
 
 function readTemplateFiles() {
@@ -233,7 +234,7 @@ export function createTemplatesRouter(dbOverride?: DbOverride) {
       },
     };
 
-    fs.writeFileSync(templatePath(templateId), JSON.stringify(payload, null, 2), "utf8");
+    fs.writeFileSync(templatePath(templateId)!, JSON.stringify(payload, null, 2), "utf8");
     logActivity(drizzleDb, {
       entity_type: "template",
       entity_id: templateId,
@@ -265,7 +266,7 @@ export function createTemplatesRouter(dbOverride?: DbOverride) {
     }
 
     const fullPath = templatePath(templateId);
-    if (!fs.existsSync(fullPath)) {
+    if (!fullPath || !fs.existsSync(fullPath)) {
       return c.json({ error: "Template not found" }, 404);
     }
 
@@ -405,7 +406,7 @@ export function createTemplatesRouter(dbOverride?: DbOverride) {
   router.delete("/:id", (c) => {
     const templateId = c.req.param("id");
     const fullPath = templatePath(templateId);
-    if (!fs.existsSync(fullPath)) {
+    if (!fullPath || !fs.existsSync(fullPath)) {
       return c.json({ error: "Template not found" }, 404);
     }
     const payload = JSON.parse(fs.readFileSync(fullPath, "utf8")) as TemplateFilePayload;

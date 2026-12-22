@@ -15,18 +15,18 @@ The frontend now supports two runtimes:
 
 1. Create a Supabase project.
 2. Run `supabase/schema.sql` in the Supabase SQL editor.
-3. Copy `frontend/.env.example` to `.env.local`.
+3. Copy `frontend/.env.example` to `frontend/.env`.
 4. Fill:
    - `VITE_SUPABASE_URL`
    - `VITE_SUPABASE_ANON_KEY`
-5. In Supabase Auth, enable `email` sign-in with magic links.
-6. Add your local/dev and production app URLs to the Supabase redirect allow-list.
+5. In Supabase Auth, add a user with an email and password. The app has no sign-up screen.
+6. Add your website and `com.namans.todo://auth/callback` to the Supabase redirect URLs.
 
 ## Current synced surface
 
 In Supabase mode, these app areas run from the cloud-backed frontend data layer:
 
-- auth shell with email magic link
+- sign-in with email and password; links sent from Supabase also work
 - groups CRUD and reorder
 - todos CRUD, complete, reorder, reminders, trash
 - connections CRUD and graph-backed connection updates

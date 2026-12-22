@@ -1039,4 +1039,39 @@ describe("Todos CRUD API", () => {
       expect(typeof body400.error).toBe("string");
     });
   });
+
+  describe("GET /api/todos", () => {
+    it("lists the live todos of all live groups, in order", async () => {
+      const post = async (url: string, body: unknown) =>
+        (await (await ctx.app.request(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        })).json()).data;
+      const [one, two, gone] = [
+        await post("/api/groups", { name: "List one" }),
+        await post("/api/groups", { name: "List two" }),
+        await post("/api/groups", { name: "List gone" }),
+      ];
+      const a = await post(`/api/groups/${one.id}/todos`, { title: "A" });
+      const b = await post(`/api/groups/${one.id}/todos`, { title: "B" });
+      const c = await post(`/api/groups/${two.id}/todos`, { title: "C" });
+      const trashed = await post(`/api/groups/${two.id}/todos`, { title: "Trashed" });
+      await post(`/api/groups/${gone.id}/todos`, { title: "In a deleted group" });
+      await ctx.app.request(`/api/todos/${trashed.id}`, { method: "DELETE" });
+      await ctx.app.request(`/api/groups/${gone.id}`, { method: "DELETE" });
+
+      const res = await ctx.app.request("/api/todos");
+      expect(res.status).toBe(200);
+      const all = (await res.json()).data as Array<{ id: string; group_id: string }>;
+      for (const group of [one, two]) {
+        const own = (await (await ctx.app.request(`/api/groups/${group.id}/todos`)).json()).data;
+        expect(all.filter((todo) => todo.group_id === group.id)).toEqual(own);
+      }
+      expect(all.map((todo) => todo.id).sort()).toEqual(
+        expect.arrayContaining([a.id, b.id, c.id].sort())
+      );
+      expect(all.some((todo) => todo.id === trashed.id || todo.group_id === gone.id)).toBe(false);
+    });
+  });
 });

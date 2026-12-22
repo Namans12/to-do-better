@@ -16,6 +16,7 @@ import {
   DatabaseBackup,
   Keyboard,
   LockKeyhole,
+  LogOut,
   Settings,
   ShieldCheck,
   Smartphone,
@@ -62,6 +63,7 @@ export default function SettingsView() {
     syncEnabled,
     syncOnline,
     session,
+    signOutSession,
     lockApp,
     setDevicePasscode,
     clearDevicePasscode,
@@ -83,6 +85,7 @@ export default function SettingsView() {
   const [confirmPasscode, setConfirmPasscode] = useState("");
   const [verifyingPasscode, setVerifyingPasscode] = useState(false);
   const [deviceAuthBusy, setDeviceAuthBusy] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
 
   useEffect(() => {
     void ensureAllTodosLoaded();
@@ -340,6 +343,23 @@ export default function SettingsView() {
     toast.success("Device unlock removed");
   };
 
+  const handleSignOut = async () => {
+    if (
+      !window.confirm(
+        "Sign out on this device? Your tasks are removed from it and stay in your account. Changes that have not synced yet are sent the next time you sign in here."
+      )
+    ) {
+      return;
+    }
+    setSigningOut(true);
+    try {
+      await signOutSession();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not sign out");
+      setSigningOut(false);
+    }
+  };
+
   return (
     <div className="animate-fade-in space-y-6 sm:space-y-8">
       <div>
@@ -366,7 +386,7 @@ export default function SettingsView() {
                   Device passcode lock
                 </div>
                 <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  Keeps this device locked even if your sync session is already signed in. The passcode stays local on this device only.
+                  Stops others from opening the app on this device, even while you are signed in. It does not encrypt your tasks, so also use a screen lock. The passcode stays on this device.
                 </div>
               </div>
               {settings.passcodeLockEnabled && (
@@ -710,13 +730,28 @@ export default function SettingsView() {
         >
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 px-4 py-3 text-sm">
             <div className="font-medium">
-              {session ? "Signed in to live sync" : "Not signed in"}
+              {!session
+                ? "Not signed in"
+                : session.user.email
+                ? `Signed in as ${session.user.email}`
+                : "Signed in to live sync"}
             </div>
             <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               {syncOnline
                 ? "Realtime sync is available. Offline edits queue automatically when needed."
                 : "Offline mode is active. Cached reads stay available and writes queue locally."}
             </div>
+            {session && (
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                disabled={signingOut}
+                className="btn-ghost mt-3 inline-flex items-center gap-2 !px-3 !py-2 text-xs text-red-500"
+              >
+                <LogOut size={14} />
+                {signingOut ? "Signing out..." : "Sign out"}
+              </button>
+            )}
           </div>
         </Panel>
       )}

@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { getDb } from "../db/connection.js";
 import { activityLogs, connectionItems, connections, groups, todos } from "../db/schema.js";
 import { logActivity } from "../lib/activity.js";
+import { dataDir, jsonFilePath } from "../lib/dataDir.js";
 import fs from "fs";
 import path from "path";
 
@@ -41,7 +42,7 @@ function findTodoInBackup(payload: BackupFilePayload, todoId: string) {
 }
 
 function backupsDir() {
-  return path.join(process.cwd(), "data", "backups");
+  return path.join(dataDir(), "backups");
 }
 
 function ensureBackupsDir() {
@@ -53,7 +54,7 @@ function ensureBackupsDir() {
 }
 
 function backupPath(backupId: string) {
-  return path.join(ensureBackupsDir(), `${backupId}.json`);
+  return jsonFilePath(ensureBackupsDir(), backupId);
 }
 
 function readBackupFiles() {
@@ -137,7 +138,7 @@ export function createBackupsRouter(dbOverride?: DbOverride) {
       activity_logs: snapshot.snapshot.activity_logs.length,
     };
 
-    fs.writeFileSync(backupPath(backupId), JSON.stringify(snapshot, null, 2), "utf8");
+    fs.writeFileSync(backupPath(backupId)!, JSON.stringify(snapshot, null, 2), "utf8");
     logActivity(drizzleDb, {
       entity_type: "backup",
       entity_id: backupId,
@@ -159,7 +160,7 @@ export function createBackupsRouter(dbOverride?: DbOverride) {
   router.post("/:id/restore", (c) => {
     const backupId = c.req.param("id");
     const fullPath = backupPath(backupId);
-    if (!fs.existsSync(fullPath)) {
+    if (!fullPath || !fs.existsSync(fullPath)) {
       return c.json({ error: "Backup not found" }, 404);
     }
 
@@ -213,7 +214,7 @@ export function createBackupsRouter(dbOverride?: DbOverride) {
     const backupId = c.req.param("id");
     const todoId = c.req.param("todoId");
     const fullPath = backupPath(backupId);
-    if (!fs.existsSync(fullPath)) {
+    if (!fullPath || !fs.existsSync(fullPath)) {
       return c.json({ error: "Backup not found" }, 404);
     }
 
@@ -239,7 +240,7 @@ export function createBackupsRouter(dbOverride?: DbOverride) {
     const backupId = c.req.param("id");
     const todoId = c.req.param("todoId");
     const fullPath = backupPath(backupId);
-    if (!fs.existsSync(fullPath)) {
+    if (!fullPath || !fs.existsSync(fullPath)) {
       return c.json({ error: "Backup not found" }, 404);
     }
 
@@ -278,7 +279,7 @@ export function createBackupsRouter(dbOverride?: DbOverride) {
   router.delete("/:id", (c) => {
     const backupId = c.req.param("id");
     const fullPath = backupPath(backupId);
-    if (!fs.existsSync(fullPath)) {
+    if (!fullPath || !fs.existsSync(fullPath)) {
       return c.json({ error: "Backup not found" }, 404);
     }
 

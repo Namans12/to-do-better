@@ -2,6 +2,10 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { VitePWA } from "vite-plugin-pwa";
 
+// The backend listens on IPv4 loopback only. The browser's Host header is passed
+// on unchanged so that the backend can check it.
+const BACKEND_URL = "http://127.0.0.1:8080";
+
 export default defineConfig({
   plugins: [
     react(),
@@ -58,12 +62,10 @@ export default defineConfig({
     port: 3000,
     proxy: {
       "/api": {
-        target: "http://localhost:8080",
-        changeOrigin: true,
+        target: BACKEND_URL,
       },
       "/health": {
-        target: "http://localhost:8080",
-        changeOrigin: true,
+        target: BACKEND_URL,
       },
     },
   },
@@ -74,12 +76,10 @@ export default defineConfig({
     port: 4173,
     proxy: {
       "/api": {
-        target: "http://localhost:8080",
-        changeOrigin: true,
+        target: BACKEND_URL,
       },
       "/health": {
-        target: "http://localhost:8080",
-        changeOrigin: true,
+        target: BACKEND_URL,
       },
     },
   },

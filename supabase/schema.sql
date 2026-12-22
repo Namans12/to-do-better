@@ -228,3 +228,65 @@ for update using (auth.uid() = user_id) with check (auth.uid() = user_id);
 drop policy if exists "graph_layouts_delete_own" on public.graph_layouts;
 create policy "graph_layouts_delete_own" on public.graph_layouts
 for delete using (auth.uid() = user_id);
+
+-- Live updates between devices: Supabase only broadcasts changes for tables in
+-- this publication. Safe to re-run, and a no-op where it was enabled by hand.
+do $$
+declare
+  synced_table text;
+begin
+  if not exists (select 1 from pg_publication where pubname = 'supabase_realtime') then
+    create publication supabase_realtime;
+  end if;
+  foreach synced_table in array array['groups', 'todos', 'connections', 'connection_items', 'activity_logs']
+  loop
+    if not exists (
+      select 1 from pg_publication_tables
+      where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = synced_table
+    ) then
+      execute format('alter publication supabase_realtime add table public.%I', synced_table);
+    end if;
+  end loop;
+end;
+$$;
+
+-- Empties the signed-in user's trash of what has been there for 30 days. The
+-- app calls it when it syncs. It runs here because deleting is final: a device
+-- with a wrong clock must not decide what has expired. updated_at is set by
+-- this server, unlike deleted_at, so an item goes only once both are old.
+create or replace function public.purge_expired_trash()
+returns void
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  cutoff constant timestamptz := now() - interval '30 days';
+  expired_todos text[];
+  touched_connections text[];
+begin
+  select coalesce(array_agg(id), '{}') into expired_todos
+  from public.todos
+  where user_id = auth.uid() and deleted_at < cutoff and updated_at < cutoff;
+
+  with removed as (
+    delete from public.connection_items where todo_id = any(expired_todos) returning connection_id
+  )
+  select coalesce(array_agg(distinct connection_id), '{}') into touched_connections from removed;
+
+  -- A connection needs at least two tasks.
+  delete from public.connections c
+  where c.id = any(touched_connections)
+    and (select count(*) from public.connection_items i where i.connection_id = c.id) < 2;
+
+  delete from public.todos where id = any(expired_todos);
+
+  -- Deleting a group deletes its tasks too, so keep it while any are left.
+  delete from public.groups g
+  where g.user_id = auth.uid() and g.deleted_at < cutoff and g.updated_at < cutoff
+    and not exists (select 1 from public.todos t where t.group_id = g.id);
+end;
+$$;
+
+revoke execute on function public.purge_expired_trash() from public, anon;
+grant execute on function public.purge_expired_trash() to authenticated;

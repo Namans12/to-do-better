@@ -11,7 +11,7 @@ import { Capacitor } from "@capacitor/core";
 import { App as CapacitorApp } from "@capacitor/app";
 import type { Session } from "@supabase/supabase-js";
 import type { AppSettings, Group, Todo, Connection, View } from "../types";
-import { groupsApi, todosApi, connectionsApi } from "../api/client";
+import { groupsApi, restTodosApi, todosApi, connectionsApi } from "../api/client";
 import { isSupabaseSyncEnabled, syncDebugEnabled } from "../sync/config";
 
 // sync/auth.ts and sync/repository.ts both statically import
@@ -320,6 +320,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   });
   const lastToastAlarmKeyRef = useRef<string | null>(null);
   const todosCacheRef = useRef<Record<string, Todo[]>>({});
+  const uncachedTodosRequestRef = useRef<Promise<void> | null>(null);
   const stateRef = useRef(state);
   const bootstrapPromiseRef = useRef<Promise<void> | null>(null);
   const snapshotHydrationPromiseRef = useRef<Promise<void> | null>(null);
@@ -479,8 +480,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     []
   );
 
-  const hydrateFromSyncSnapshot = useCallback(async () => {
-    if (!isSupabaseSyncEnabled || !stateRef.current.session) return;
+  // During startup the session is passed in: offline, the cache is ready before
+  // React has rendered the session into stateRef.
+  const hydrateFromSyncSnapshot = useCallback(async (session = stateRef.current.session) => {
+    if (!isSupabaseSyncEnabled || !session) return;
     const snapshot = await readSyncedSnapshot();
     const groups = snapshot.groups;
     const nextSelectedGroupId =
@@ -520,8 +523,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
         while (queuedBootstrapRef.current) {
           const request = queuedBootstrapRef.current;
           queuedBootstrapRef.current = null;
-          const session =
-            request.session !== undefined ? request.session : await getSyncSession();
+          let session: Session | null = null;
+          try {
+            session = request.session !== undefined ? request.session : await getSyncSession();
+          } catch (error) {
+            // Without this the app would stay on the loading screen forever.
+            console.error(error);
+            setState((s) => ({ ...s, authReady: true, loading: false }));
+            continue;
+          }
 
           debugSyncLog("bootstrap:start", {
             reason: request.reason,
@@ -531,6 +541,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
           try {
             await setSyncSession(session);
             if (!session) {
+              // Only a real sign-out removes the cached data; a session that
+              // could not be read yet (e.g. offline) must not.
+              if (request.reason === "auth:SIGNED_OUT") await primeSyncState(null);
               todosCacheRef.current = {};
               setState((s) => ({
                 ...s,
@@ -550,11 +563,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
               ...s,
               session,
               authReady: true,
-              loading: true,
+              // Supabase reports SIGNED_IN every time the tab regains focus. The
+              // loading screen unmounts the app, along with anything being typed.
+              loading: s.session?.user.id === session.user.id ? s.loading : true,
             }));
 
             await primeSyncState(session);
-            await hydrateFromSyncSnapshot();
+            await hydrateFromSyncSnapshot(session);
             setState((s) => ({
               ...s,
               session,
@@ -566,7 +581,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             console.error(error);
             if (isTransientSyncBootstrapError(error)) {
               console.warn("Live sync bootstrap failed over to the cached snapshot.", error);
-              await hydrateFromSyncSnapshot().catch(() => undefined);
+              await hydrateFromSyncSnapshot(session).catch(() => undefined);
             } else {
               toast.error(getActionErrorMessage("start live sync", error));
             }
@@ -666,6 +681,34 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setState((s) => ({ ...s, sidebarOpen: open }));
   }, []);
 
+  // Local mode only: the synced mode reads everything from its snapshot.
+  const loadUncachedTodos = useCallback(() => {
+    // Callers overlap at startup, and each answer changes the groups again.
+    return (uncachedTodosRequestRef.current ??= (async () => {
+      const uncached = stateRef.current.groups.filter((group) => !todosCacheRef.current[group.id]);
+      if (uncached.length === 0) return;
+      try {
+        const loaded =
+          uncached.length === 1
+            ? await restTodosApi.list(uncached[0]!.id)
+            : await restTodosApi.listAll();
+        for (const { id } of uncached) {
+          // It may have been opened, and so loaded, in the meantime.
+          todosCacheRef.current[id] ??= loaded.filter((todo) => todo.group_id === id);
+        }
+      } catch {
+        // Best effort: opening a group loads it and reports errors.
+        return;
+      }
+      setState((s) => {
+        const allTodos = buildAllTodosSnapshot(s.groups, s.selectedGroupId, s.todos, todosCacheRef.current);
+        return { ...s, groups: sortGroupsByRecentActivity(s.groups, allTodos), allTodos };
+      });
+    })().finally(() => {
+      uncachedTodosRequestRef.current = null;
+    }));
+  }, []);
+
   const ensureAllTodosLoaded = useCallback(async () => {
     if (isSupabaseSyncEnabled && stateRef.current.session) {
       const snapshot = await readSyncedSnapshot();
@@ -679,19 +722,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       return snapshot.todos;
     }
 
-    const groups = stateRef.current.groups;
-    if (groups.length === 0) return [];
-
-    await Promise.all(
-      groups.map(async (group) => {
-        if (todosCacheRef.current[group.id]) return;
-        try {
-          todosCacheRef.current[group.id] = await todosApi.list(group.id);
-        } catch {
-          // Keep best-effort behavior; visible group fetches still use refreshTodos.
-        }
-      })
-    );
+    if (stateRef.current.groups.length === 0) return [];
+    await loadUncachedTodos();
 
     const currentState = stateRef.current;
     const merged = buildAllTodosSnapshot(
@@ -754,8 +786,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const signOutSession = useCallback(async () => {
     if (!isSupabaseSyncEnabled) return;
+    // Last chance to send changes while still signed in. Any that can't be sent
+    // stay queued for this account.
+    await flushPendingOperations();
     await signOutSync();
-    await setSyncSession(null);
+    await primeSyncState(null);
     todosCacheRef.current = {};
     setState((s) => ({
       ...s,
@@ -764,6 +799,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       todos: [],
       allTodos: [],
       connections: [],
+      activeReminderAlarm: null,
       session: null,
     }));
   }, []);
@@ -945,7 +981,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
         if (!E2E_MODE && "Notification" in window) {
           if (Notification.permission === "granted") {
-            new Notification(prefix, { body: nextAlarm.title });
+            try {
+              new Notification(prefix, { body: nextAlarm.title });
+            } catch {
+              // Chrome on Android throws here; the in-app alarm still shows.
+            }
           } else if (Notification.permission === "default") {
             Notification.requestPermission().catch(() => undefined);
           }
@@ -1016,26 +1056,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
     let resumeListener: { remove: () => Promise<void> } | null = null;
     let tauriUnlisten: (() => void) | null = null;
 
+    const openAuthLink = async (url: string, reason: string) => {
+      try {
+        if (!(await handleAuthRedirect(url)) || cancelled) return;
+        await scheduleSyncBootstrap(reason);
+      } catch (error) {
+        console.error(error);
+        if (!cancelled && error instanceof Error) toast.error(error.message, { id: "auth-link" });
+      }
+    };
+
     const setupNativeAppLifecycle = async () => {
       try {
         if (Capacitor.isNativePlatform()) {
-          const launchUrl = await CapacitorApp.getLaunchUrl();
-          if (!cancelled && launchUrl?.url) {
-            const handled = await handleAuthRedirect(launchUrl.url);
-            if (handled) {
-              await scheduleSyncBootstrap("native-launch-url");
-            }
-          }
-
-          urlListener = await CapacitorApp.addListener("appUrlOpen", async ({ url }) => {
-            try {
-              const handled = await handleAuthRedirect(url);
-              if (!cancelled && handled) {
-                await scheduleSyncBootstrap("native-app-url");
-              }
-            } catch (error) {
-              console.error(error);
-            }
+          urlListener = await CapacitorApp.addListener("appUrlOpen", ({ url }) => {
+            void openAuthLink(url, "native-app-url");
           });
 
           resumeListener = await CapacitorApp.addListener("resume", async () => {
@@ -1047,6 +1082,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
               console.error(error);
             }
           });
+
+          const launchUrl = await CapacitorApp.getLaunchUrl();
+          if (!cancelled && launchUrl?.url) await openAuthLink(launchUrl.url, "native-launch-url");
         }
 
         if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
@@ -1062,30 +1100,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
             console.error(error);
           }
 
-          const urls = await getCurrent();
-          if (!cancelled && urls?.length) {
-            for (const url of urls) {
-              const handled = await handleAuthRedirect(url);
-              if (handled) {
-                await scheduleSyncBootstrap("tauri-current-url");
-                break;
-              }
-            }
-          }
-
-          tauriUnlisten = await onOpenUrl(async (urls) => {
-            try {
-              for (const url of urls) {
-                const handled = await handleAuthRedirect(url);
-                if (!cancelled && handled) {
-                  await scheduleSyncBootstrap("tauri-open-url");
-                  break;
-                }
-              }
-            } catch (error) {
-              console.error(error);
-            }
+          tauriUnlisten = await onOpenUrl((urls) => {
+            for (const url of urls) void openAuthLink(url, "tauri-open-url");
           });
+
+          const urls = await getCurrent();
+          if (!cancelled) for (const url of urls ?? []) await openAuthLink(url, "tauri-current-url");
         }
       } catch (error) {
         console.error(error);
@@ -1135,45 +1155,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (state.groups.length === 0) return;
     if (isSupabaseSyncEnabled) return;
-    let cancelled = false;
-    const warm = async () => {
-      await Promise.all(
-        state.groups.map(async (group) => {
-          if (todosCacheRef.current[group.id]) return;
-          try {
-            const todos = await todosApi.list(group.id);
-            if (!cancelled) {
-              todosCacheRef.current[group.id] = todos;
-              setState((s) => ({
-                ...s,
-                groups: sortGroupsByRecentActivity(
-                  s.groups,
-                  buildAllTodosSnapshot(
-                    s.groups,
-                    s.selectedGroupId,
-                    s.todos,
-                    todosCacheRef.current
-                  )
-                ),
-                allTodos: buildAllTodosSnapshot(
-                  s.groups,
-                  s.selectedGroupId,
-                  s.todos,
-                  todosCacheRef.current
-                ),
-              }));
-            }
-          } catch {
-            // Ignore cache warm failures; regular refresh handles visible state.
-          }
-        })
-      );
-    };
-    warm();
-    return () => {
-      cancelled = true;
-    };
-  }, [state.groups, state.session]);
+    void loadUncachedTodos();
+  }, [state.groups, loadUncachedTodos]);
 
   useEffect(() => {
     if (!isSupabaseSyncEnabled || !state.authReady || state.loading || !state.session) return;
@@ -1196,7 +1179,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       cancelled = true;
       unsubscribe?.();
     };
-  }, [state.authReady, state.loading, state.session, scheduleSyncHydration]);
+    // Keyed by account: a refreshed token is a new session object, but not a
+    // reason to resubscribe.
+  }, [state.authReady, state.loading, state.session?.user.id, scheduleSyncHydration]);
 
   useEffect(() => {
     return () => {

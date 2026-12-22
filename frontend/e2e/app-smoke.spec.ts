@@ -50,7 +50,7 @@ test("main app flow covers shortcuts, reminders, and connection meaning", async 
   await page.keyboard.press("t");
 
   await dismissReminderAlarm(page);
-  await page.getByText(groupName, { exact: true }).click();
+  await page.locator("aside").getByText(groupName, { exact: true }).click();
   await expect(page.getByRole("heading", { name: groupName, exact: true })).toBeVisible();
 
   await page.getByRole("button", { name: /Add a to-do/i }).click();
@@ -88,7 +88,7 @@ test("main app flow covers shortcuts, reminders, and connection meaning", async 
   await page.getByRole("button", { name: /Dependency/i }).click();
   await page.getByRole("button", { name: new RegExp(firstTodo) }).click();
   await page.getByRole("button", { name: new RegExp(secondTodo) }).click();
-  await page.getByRole("button", { name: /Create Connection/i }).click();
+  await modal.getByRole("button", { name: /Create Connection/i }).click();
 
   await expect(page.getByText("Dependency").first()).toBeVisible();
   await expect(page.getByText(firstTodo)).toBeVisible();

@@ -122,7 +122,18 @@ function TodoItem({
     const nextCompleted = !optimisticCompleted;
     setOptimisticCompleted(nextCompleted);
     try {
-      await todosApi.toggleComplete(todo.id);
+      const updated = await todosApi.toggleComplete(todo.id);
+      const done = updated.is_completed === 1;
+      if (nextCompleted && !done) {
+        // A recurring task moved on to its next date instead of staying done.
+        const next = updated.reminder_at ?? updated.next_occurrence_at;
+        toast.success(
+          next
+            ? `Done. Next: ${new Date(next).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })}`
+            : "Done"
+        );
+      }
+      setOptimisticCompleted(done);
       setTimeout(() => {
         setIsChecking(false);
       }, 220);

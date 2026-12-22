@@ -1,4 +1,5 @@
 import { useApp } from "./context/useApp";
+import ErrorBoundary from "./components/ErrorBoundary";
 import PasscodeLockScreen from "./components/PasscodeLockScreen";
 import { Keyboard, Menu } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo } from "react";
@@ -375,13 +376,16 @@ export default function App() {
                 : "max-w-3xl py-5 sm:py-8"
             }`}
           >
-            {currentView === "todos" && <TodoList />}
-            {currentView === "trash" && <TrashView />}
-            {currentView === "connections" && <ConnectionView />}
-            {currentView === "search" && <SearchView />}
-            {currentView === "graph" && <GraphView />}
-            {currentView === "planner" && <ReminderView />}
-            {currentView === "settings" && <SettingsView />}
+            {/* The key starts afresh when switching to another view. */}
+            <ErrorBoundary key={currentView}>
+              {currentView === "todos" && <TodoList />}
+              {currentView === "trash" && <TrashView />}
+              {currentView === "connections" && <ConnectionView />}
+              {currentView === "search" && <SearchView />}
+              {currentView === "graph" && <GraphView />}
+              {currentView === "planner" && <ReminderView />}
+              {currentView === "settings" && <SettingsView />}
+            </ErrorBoundary>
           </div>
         </div>
       </main>

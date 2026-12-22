@@ -1184,7 +1184,9 @@ async function remoteBuildConnection(connectionId: string) {
   return connection;
 }
 
-async function createGroupRemote(name: string, id: string = crypto.randomUUID()) {
+// Neither create asks first whether the name is taken: the local copy was just
+// checked, and the database's unique index has the final say either way.
+async function createGroupRemote(name: string, id: string, isReplay = false) {
   if (!supabase) throw new Error("Supabase sync is not configured.");
   const userId = await requireUserId();
   const normalizedName = normalizeGroupNameForStore(name);
@@ -1193,8 +1195,8 @@ async function createGroupRemote(name: string, id: string = crypto.randomUUID())
   }
   // Idempotent replay: a prior attempt may have inserted this row (by client id)
   // before its queue entry was deleted. Treat that as success instead of failing
-  // the name-uniqueness check against the row we ourselves created.
-  {
+  // on the row we ourselves created.
+  if (isReplay) {
     const { data: existingById, error: existingError } = await supabase
       .from("groups")
       .select("id,name,position,created_at,updated_at")
@@ -1212,20 +1214,6 @@ async function createGroupRemote(name: string, id: string = crypto.randomUUID())
     }
   }
   const snapshot = await getSnapshot();
-  const { data: remoteGroups, error: remoteGroupsError } = await supabase
-    .from("groups")
-    .select("id,name")
-    .eq("user_id", userId);
-  if (remoteGroupsError) throw toRepositoryError("create the group", remoteGroupsError);
-  const hasRemoteDuplicate = (remoteGroups ?? []).some((group) => {
-    const remoteName = typeof group.name === "string" ? group.name : "";
-    return normalizeGroupNameForCompare(remoteName) === normalizeGroupNameForCompare(normalizedName);
-  });
-  if (hasRemoteDuplicate) {
-    throw new Error(
-      "A group with this name already exists (including in Trash). Restore or permanently delete it first."
-    );
-  }
   // On replay the group is already in the local snapshot.
   const position = snapshot.groups.find((group) => group.id === id)?.position ?? snapshot.groups.length;
   const timestamp = nowIso();
@@ -1252,7 +1240,7 @@ async function createGroupRemote(name: string, id: string = crypto.randomUUID())
     ).error;
   }
   if (error) throw toRepositoryError("create the group", error);
-  await writeRemoteActivity("group", id, "created", `Created group "${normalizedName}".`, {
+  void writeRemoteActivity("group", id, "created", `Created group "${normalizedName}".`, {
     name: normalizedName,
   });
   return {
@@ -1338,20 +1326,20 @@ async function reorderRemote(table: VersionedTable, items: Array<{ id: string; p
 async function createTodoRemote(
   groupId: string,
   title: string,
-  description?: string,
-  options?: Record<string, unknown>,
-  id: string = crypto.randomUUID()
+  description: string | undefined,
+  options: Record<string, unknown> | undefined,
+  id: string,
+  isReplay = false
 ) {
   if (!supabase) throw new Error("Supabase sync is not configured.");
   const userId = await requireUserId();
   const normalizedTitle = normalizeTodoTitleForStore(title);
-  const normalizedTitleCompare = normalizeTodoTitleForCompare(normalizedTitle);
   if (!normalizedTitle) {
     throw new Error("Title is required and must be a non-empty string");
   }
   // Idempotent replay: if a previous attempt already inserted this row by client
-  // id, return it instead of failing the title-uniqueness check.
-  {
+  // id, return it instead of failing on our own row.
+  if (isReplay) {
     const { data: existingById, error: existingError } = await supabase
       .from("todos")
       .select("*")
@@ -1364,20 +1352,6 @@ async function createTodoRemote(
     }
   }
   const snapshot = await getSnapshot();
-  const { data: remoteTodos, error: remoteTodosError } = await supabase
-    .from("todos")
-    .select("id,title")
-    .eq("user_id", userId)
-    .eq("group_id", groupId)
-    .is("deleted_at", null);
-  if (remoteTodosError) throw toRepositoryError("create the task", remoteTodosError);
-  const hasRemoteDuplicate = (remoteTodos ?? []).some((todo) => {
-    const remoteTitle = typeof todo.title === "string" ? todo.title : "";
-    return normalizeTodoTitleForCompare(remoteTitle) === normalizedTitleCompare;
-  });
-  if (hasRemoteDuplicate) {
-    throw new Error("A to-do with this title already exists in this group");
-  }
   const groupTodos = snapshot.todos.filter((todo) => todo.group_id === groupId && !todo.deleted_at);
   // On replay the task is already in the local snapshot.
   const position = snapshot.todos.find((todo) => todo.id === id)?.position ?? groupTodos.length;
@@ -1420,7 +1394,7 @@ async function createTodoRemote(
     ).error;
   }
   if (error) throw toRepositoryError("create the task", error);
-  await writeRemoteActivity("todo", id, "created", `Created task "${normalizedTitle}".`, {
+  void writeRemoteActivity("todo", id, "created", `Created task "${normalizedTitle}".`, {
     title: normalizedTitle,
     group_id: groupId,
   });
@@ -1888,17 +1862,18 @@ async function cutConnectionRemote(connectionId: string, fromTodoId: string, toT
 
 async function reorderConnectionItemsRemote(connectionId: string, todoIds: string[]) {
   if (!supabase) throw new Error("Supabase sync is not configured.");
+  const sb = supabase;
   const rows = await fetchConnectionItemsForConnection(connectionId);
   const rowByTodoId = new Map(rows.map((row) => [row.todo_id, row]));
-  for (let index = 0; index < todoIds.length; index += 1) {
-    const row = rowByTodoId.get(todoIds[index]!);
-    if (!row) continue;
-    const { error: updateError } = await supabase
-      .from("connection_items")
-      .update({ position: index })
-      .eq("id", row.id);
-    if (updateError) throw updateError;
-  }
+  const results = await Promise.all(
+    todoIds.map(async (todoId, position) => {
+      const row = rowByTodoId.get(todoId);
+      if (!row || row.position === position) return null;
+      return sb.from("connection_items").update({ position }).eq("id", row.id);
+    })
+  );
+  const failed = results.find((result) => result?.error);
+  if (failed) throw failed.error;
 }
 
 async function removeConnectionItemRemote(connectionId: string, todoId: string) {
@@ -1955,7 +1930,7 @@ async function applyQueuedOperation(operation: PendingOperation) {
   const id = payload.id as string;
   switch (operation.kind) {
     case "group.create": {
-      const group = await createGroupRemote(payload.name as string, id);
+      const group = await createGroupRemote(payload.name as string, id, true);
       await adoptServerVersions("groups", new Map([[id, { version: group.updated_at }]]));
       return;
     }
@@ -1976,7 +1951,8 @@ async function applyQueuedOperation(operation: PendingOperation) {
         payload.title as string,
         payload.description as string | undefined,
         payload.options as Record<string, unknown> | undefined,
-        id
+        id,
+        true
       );
       await adoptServerVersions("todos", new Map([[id, { version: todo.updated_at }]]));
       return;
@@ -2278,42 +2254,70 @@ export async function primeSyncState(session: Session | null) {
   }
 }
 
+type RemoteChange = {
+  table: string;
+  eventType: string;
+  new: Record<string, unknown>;
+  errors: string[] | null;
+};
+
+/**
+ * The server also announces the changes this device made itself. Those are here
+ * already, so they are no reason to download everything again. Returns false when
+ * any of the changes is news.
+ */
+async function absorbKnownChanges(changes: RemoteChange[]) {
+  const snapshot = await getSnapshot();
+  const activity: ActivityLog[] = [];
+  for (const { table, eventType, new: row, errors } of changes) {
+    if (eventType === "DELETE" || errors?.length) return false;
+    if (table === "activity_logs") {
+      if (!snapshot.activity.some((entry) => entry.id === row.id)) {
+        activity.push(normalizeActivity(row as ActivityRow));
+      }
+      continue;
+    }
+    if (table !== "groups" && table !== "todos") return false;
+    const local = snapshot[table].find((item) => item.id === row.id);
+    // The same moment is written differently here and on the server.
+    if (!local || Date.parse(local.updated_at) !== Date.parse(row.updated_at as string)) return false;
+  }
+  if (activity.length > 0) {
+    await mutateSnapshot((draft) => {
+      draft.activity = [...activity, ...draft.activity]
+        .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+        .slice(0, 200);
+    });
+  }
+  return true;
+}
+
 export function subscribeToRealtime(onInvalidate: () => void) {
   if (!supabase || !activeSession) return () => {};
   let realtimeRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let realtimeRefreshPromise: Promise<void> | null = null;
-  // Set when an event arrives while a refresh is already running, so we run one
-  // more refresh afterwards. Without this, changes that land during an in-flight
-  // refetch were silently dropped and devices could stay stale until the next
-  // unrelated event.
-  let realtimeRefreshDirty = false;
+  // Also collects what arrives while a refresh is already running, which then
+  // gets another look afterwards: that refresh may have missed it.
+  let changes: RemoteChange[] = [];
 
   const runRealtimeRefresh = () => {
-    if (realtimeRefreshPromise) {
-      realtimeRefreshDirty = true;
-      return;
-    }
+    if (realtimeRefreshPromise) return;
+    const seen = changes;
+    changes = [];
     realtimeRefreshPromise = (async () => {
-      await refreshRemoteSnapshot();
+      if (!(await absorbKnownChanges(seen))) await refreshRemoteSnapshot();
       onInvalidate();
     })()
       .catch((error) => console.warn("Live sync refresh failed; keeping the cached data.", error))
       .finally(() => {
       realtimeRefreshPromise = null;
-      if (realtimeRefreshDirty) {
-        realtimeRefreshDirty = false;
-        runRealtimeRefresh();
-      }
+      if (changes.length > 0) runRealtimeRefresh();
     });
   };
 
-  const scheduleRealtimeRefresh = () => {
-    if (realtimeRefreshPromise) {
-      // A refresh is mid-flight; make sure another runs once it settles.
-      realtimeRefreshDirty = true;
-      return;
-    }
-    if (realtimeRefreshTimer) return;
+  const onChange = (change: RemoteChange) => {
+    changes.push(change);
+    if (realtimeRefreshPromise || realtimeRefreshTimer) return;
     realtimeRefreshTimer = setTimeout(() => {
       realtimeRefreshTimer = null;
       runRealtimeRefresh();
@@ -2321,23 +2325,10 @@ export function subscribeToRealtime(onInvalidate: () => void) {
   };
 
   realtimeChannel?.unsubscribe();
-  realtimeChannel = supabase
-    .channel(`nodes-sync-${activeSession.user.id}`)
-    .on("postgres_changes", { event: "*", schema: "public", table: "groups" }, () => {
-      scheduleRealtimeRefresh();
-    })
-    .on("postgres_changes", { event: "*", schema: "public", table: "todos" }, () => {
-      scheduleRealtimeRefresh();
-    })
-    .on("postgres_changes", { event: "*", schema: "public", table: "connections" }, () => {
-      scheduleRealtimeRefresh();
-    })
-    .on("postgres_changes", { event: "*", schema: "public", table: "connection_items" }, () => {
-      scheduleRealtimeRefresh();
-    })
-    .on("postgres_changes", { event: "*", schema: "public", table: "activity_logs" }, () => {
-      scheduleRealtimeRefresh();
-    });
+  realtimeChannel = supabase.channel(`nodes-sync-${activeSession.user.id}`);
+  for (const table of ["groups", "todos", "connections", "connection_items", "activity_logs"]) {
+    realtimeChannel.on("postgres_changes", { event: "*", schema: "public", table }, onChange);
+  }
   realtimeChannel.subscribe();
 
   const onOnline = () => {

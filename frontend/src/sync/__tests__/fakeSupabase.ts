@@ -19,6 +19,17 @@ function createServer() {
   /** The server does the work, but the answer never arrives. */
   loseResponse: null as null | ((table: string, op: string) => boolean),
   onRequest: null as null | ((table: string, op: string) => void | Promise<void>),
+  listeners: [] as Array<{ table: string; callback: (change: unknown) => void }>,
+  /** Tells every subscriber about a write, the device that made it included. */
+  announce(table: string, eventType: string, row: Row) {
+    const sent = { ...row };
+    for (const key of ["created_at", "updated_at"]) {
+      if (sent[key]) sent[key] = String(sent[key]).replace("Z", "+00:00");
+    }
+    for (const listener of this.listeners) {
+      if (listener.table === table) listener.callback({ table, eventType, new: sent, errors: null });
+    }
+  },
   reset() {
     this.tables = {
       groups: [],
@@ -33,6 +44,7 @@ function createServer() {
     this.fail = null;
     this.onRequest = null;
     this.loseResponse = null;
+    this.listeners = [];
   },
   };
 }
@@ -118,6 +130,7 @@ class Query {
       const violation = uniqueViolation(this.table, next);
       if (violation) return { data: null, error: violation, count: null };
       server.tables[this.table] = next;
+      for (const row of next.slice(rows.length)) server.announce(this.table, "INSERT", row);
       return { data: null, error: null, count: null };
     }
     if (this.op === "delete") {
@@ -134,6 +147,7 @@ class Query {
       if (violation) return { data: null, error: violation, count: null };
       server.tables[this.table] = next;
       result = [...replaced.values()];
+      for (const row of result) server.announce(this.table, "UPDATE", row);
     }
 
     result = result.map((row) => ({ ...row })).sort((a, b) => {
@@ -163,6 +177,17 @@ export const supabase = {
     return { data: null, error: null };
   },
   from: (table: string) => new Query(table),
+  channel: () => {
+    const channel = {
+      on(_type: string, filter: { table: string }, callback: (change: unknown) => void) {
+        server.listeners.push({ table: filter.table, callback });
+        return channel;
+      },
+      subscribe: () => channel,
+      unsubscribe: () => void (server.listeners = []),
+    };
+    return channel;
+  },
   auth: {
     getSession: async () => ({
       data: { session: server.authUser ? { user: { id: server.authUser } } : null },

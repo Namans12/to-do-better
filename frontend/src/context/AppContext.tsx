@@ -479,8 +479,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     []
   );
 
-  const hydrateFromSyncSnapshot = useCallback(async () => {
-    if (!isSupabaseSyncEnabled || !stateRef.current.session) return;
+  // During startup the session is passed in: offline, the cache is ready before
+  // React has rendered the session into stateRef.
+  const hydrateFromSyncSnapshot = useCallback(async (session = stateRef.current.session) => {
+    if (!isSupabaseSyncEnabled || !session) return;
     const snapshot = await readSyncedSnapshot();
     const groups = snapshot.groups;
     const nextSelectedGroupId =
@@ -520,8 +522,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
         while (queuedBootstrapRef.current) {
           const request = queuedBootstrapRef.current;
           queuedBootstrapRef.current = null;
-          const session =
-            request.session !== undefined ? request.session : await getSyncSession();
+          let session: Session | null = null;
+          try {
+            session = request.session !== undefined ? request.session : await getSyncSession();
+          } catch (error) {
+            // Without this the app would stay on the loading screen forever.
+            console.error(error);
+            setState((s) => ({ ...s, authReady: true, loading: false }));
+            continue;
+          }
 
           debugSyncLog("bootstrap:start", {
             reason: request.reason,
@@ -531,6 +540,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
           try {
             await setSyncSession(session);
             if (!session) {
+              // Only a real sign-out removes the cached data; a session that
+              // could not be read yet (e.g. offline) must not.
+              if (request.reason === "auth:SIGNED_OUT") await primeSyncState(null);
               todosCacheRef.current = {};
               setState((s) => ({
                 ...s,
@@ -550,11 +562,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
               ...s,
               session,
               authReady: true,
-              loading: true,
+              // Supabase reports SIGNED_IN every time the tab regains focus. The
+              // loading screen unmounts the app, along with anything being typed.
+              loading: s.session?.user.id === session.user.id ? s.loading : true,
             }));
 
             await primeSyncState(session);
-            await hydrateFromSyncSnapshot();
+            await hydrateFromSyncSnapshot(session);
             setState((s) => ({
               ...s,
               session,
@@ -566,7 +580,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             console.error(error);
             if (isTransientSyncBootstrapError(error)) {
               console.warn("Live sync bootstrap failed over to the cached snapshot.", error);
-              await hydrateFromSyncSnapshot().catch(() => undefined);
+              await hydrateFromSyncSnapshot(session).catch(() => undefined);
             } else {
               toast.error(getActionErrorMessage("start live sync", error));
             }
@@ -754,8 +768,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const signOutSession = useCallback(async () => {
     if (!isSupabaseSyncEnabled) return;
+    // Last chance to send changes while still signed in. Any that can't be sent
+    // stay queued for this account.
+    await flushPendingOperations();
     await signOutSync();
-    await setSyncSession(null);
+    await primeSyncState(null);
     todosCacheRef.current = {};
     setState((s) => ({
       ...s,
@@ -945,7 +962,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
         if (!E2E_MODE && "Notification" in window) {
           if (Notification.permission === "granted") {
-            new Notification(prefix, { body: nextAlarm.title });
+            try {
+              new Notification(prefix, { body: nextAlarm.title });
+            } catch {
+              // Chrome on Android throws here; the in-app alarm still shows.
+            }
           } else if (Notification.permission === "default") {
             Notification.requestPermission().catch(() => undefined);
           }
@@ -1196,7 +1217,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       cancelled = true;
       unsubscribe?.();
     };
-  }, [state.authReady, state.loading, state.session, scheduleSyncHydration]);
+    // Keyed by account: a refreshed token is a new session object, but not a
+    // reason to resubscribe.
+  }, [state.authReady, state.loading, state.session?.user.id, scheduleSyncHydration]);
 
   useEffect(() => {
     return () => {

@@ -2,6 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { Fingerprint, LockKeyhole } from "lucide-react";
 import toast from "react-hot-toast";
 import { useApp } from "../context/useApp";
+import { getPasscodeWaitMs } from "../utils/passcode";
+
+function formatWait(ms: number) {
+  const seconds = Math.ceil(ms / 1000);
+  return seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
+}
 
 export default function PasscodeLockScreen() {
   const { unlockWithPasscode, unlockWithDeviceAuth, deviceAuthAvailable, deviceAuthConfigured } =
@@ -9,16 +15,19 @@ export default function PasscodeLockScreen() {
   const [passcode, setPasscode] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [deviceAuthBusy, setDeviceAuthBusy] = useState(false);
+  const [waitMs, setWaitMs] = useState(getPasscodeWaitMs);
+  const waiting = waitMs > 0;
   const attemptedAutoUnlockRef = useRef(false);
 
   const submit = async () => {
-    if (passcode.length < 4) return;
+    if (passcode.length < 4 || waiting) return;
     setSubmitting(true);
     try {
       const ok = await unlockWithPasscode(passcode);
       if (!ok) {
         toast.error("Incorrect passcode");
         setPasscode("");
+        setWaitMs(getPasscodeWaitMs());
       }
     } finally {
       setSubmitting(false);
@@ -43,6 +52,12 @@ export default function PasscodeLockScreen() {
     attemptedAutoUnlockRef.current = true;
     void submitDeviceAuth();
   }, [deviceAuthAvailable, deviceAuthConfigured]);
+
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = window.setInterval(() => setWaitMs(getPasscodeWaitMs()), 1000);
+    return () => window.clearInterval(timer);
+  }, [waiting]);
 
   return (
     <div className="h-screen overflow-y-auto bg-slate-950 text-slate-100">
@@ -90,11 +105,16 @@ export default function PasscodeLockScreen() {
             <button
               type="button"
               onClick={() => void submit()}
-              disabled={submitting || passcode.length < 4}
+              disabled={submitting || waiting || passcode.length < 4}
               className="w-full rounded-2xl bg-indigo-500 px-4 py-4 text-sm font-semibold text-white transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-60"
             >
               {submitting ? "Unlocking..." : "Unlock"}
             </button>
+            {waiting && (
+              <p role="status" className="text-center text-sm text-amber-300">
+                Too many wrong attempts. Try again in {formatWait(waitMs)}.
+              </p>
+            )}
           </div>
         </div>
       </div>

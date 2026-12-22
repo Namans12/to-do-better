@@ -2,6 +2,9 @@ import { openDB } from "idb";
 import type { ActivityLog, Connection, Group, Todo } from "../types";
 
 export interface SyncCacheSnapshot {
+  // Account the cached data belongs to. Missing on caches written by versions
+  // that did not record it.
+  userId?: string;
   groups: Group[];
   todos: Todo[];
   connections: Connection[];
@@ -32,9 +35,12 @@ export interface PendingOperation {
     | "connection.delete";
   payload: Record<string, unknown>;
   createdAt: string;
+  // Account that made the change; it is only ever replayed for that account.
+  userId?: string;
   // Number of failed replay attempts; used to drop poison operations instead of
   // letting them wedge the queue forever.
   attempts?: number;
+  lastAttemptAt?: string;
 }
 
 interface SyncDbSchema {

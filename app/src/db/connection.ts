@@ -5,8 +5,9 @@ import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import * as schema from "./schema.js";
 import path from "path";
 import fs from "fs";
+import { dataDir } from "../lib/dataDir.js";
 
-const DEFAULT_DB_PATH = path.join(process.cwd(), "data", "todos.db");
+const DEFAULT_DB_PATH = path.join(dataDir(), "todos.db");
 
 export type AppDatabase = BetterSQLite3Database<typeof schema>;
 export type SqliteConnection = SqliteDatabase;

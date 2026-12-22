@@ -386,7 +386,7 @@ export default function SettingsView() {
                   Device passcode lock
                 </div>
                 <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  Keeps this device locked even if your sync session is already signed in. The passcode stays local on this device only.
+                  Stops others from opening the app on this device, even while you are signed in. It does not encrypt your tasks, so also use a screen lock. The passcode stays on this device.
                 </div>
               </div>
               {settings.passcodeLockEnabled && (

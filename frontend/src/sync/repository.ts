@@ -99,6 +99,7 @@ let flushRequested = false;
 let remoteSnapshotRequest: { epoch: number; promise: Promise<SyncCacheSnapshot> } | null = null;
 let fetchSequence = 0;
 let committedFetchSequence = 0;
+let lastTrashPurge = { epoch: -1, at: 0 };
 let lastQueuedAtMs = 0;
 const REMOTE_PAGE_SIZE = 1000;
 const REMOTE_ID_CHUNK_SIZE = 100;
@@ -2228,6 +2229,23 @@ async function claimUnownedCache() {
   }
 }
 
+const TRASH_PURGE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+/** Has the server delete what has been in the trash for 30 days. */
+async function purgeExpiredTrash() {
+  if (!supabase) return;
+  const epoch = sessionEpoch;
+  if (lastTrashPurge.epoch === epoch && Date.now() - lastTrashPurge.at < TRASH_PURGE_INTERVAL_MS) return;
+  const { error } = await supabase.rpc("purge_expired_trash");
+  if (error) {
+    // Housekeeping must not hold up syncing. The function is missing until
+    // supabase/schema.sql has been run again.
+    console.warn("Live sync could not clear out old trash.", error);
+    if (isNetworkError(error)) return;
+  }
+  lastTrashPurge = { epoch, at: Date.now() };
+}
+
 export function setSyncSession(session: Session | null) {
   activateSession(session);
 }
@@ -2252,6 +2270,7 @@ export async function primeSyncState(session: Session | null) {
     await claimUnownedCache();
     // Send first, so that the refresh already includes this device's changes.
     await flushQueue();
+    if (epoch === sessionEpoch) await purgeExpiredTrash();
     if (epoch === sessionEpoch) await refreshRemoteSnapshot();
   } catch (error) {
     if (!isNetworkError(error)) throw error;

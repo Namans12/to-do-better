@@ -1,7 +1,7 @@
 import type { AuthChangeEvent, Session } from "@supabase/supabase-js";
 import { Capacitor } from "@capacitor/core";
-import { syncDebugEnabled } from "./config";
-import { supabase } from "./supabase";
+import { isBrowserOnline, syncDebugEnabled } from "./config";
+import { AUTH_STORAGE_KEY, supabase } from "./supabase";
 
 const NATIVE_AUTH_REDIRECT_URL = "com.namans.todo://auth/callback";
 const EMAIL_OTP_TYPES = new Set([
@@ -12,6 +12,7 @@ const EMAIL_OTP_TYPES = new Set([
   "email_change",
   "email",
 ] as const);
+const SESSION_RENEW_TIMEOUT_MS = 4_000;
 let sessionPromise: Promise<Session | null> | null = null;
 let redirectPromise: Promise<boolean> | null = null;
 
@@ -54,13 +55,44 @@ export function getAuthRedirectUrl() {
   return isNativeShell() ? NATIVE_AUTH_REDIRECT_URL : window.location.origin;
 }
 
+/**
+ * The saved login, even if it has expired. Renewing it needs the network, but
+ * showing this device's own cached tasks does not. The server still rejects it.
+ */
+function readStoredSession(): Session | null {
+  try {
+    const session = JSON.parse(localStorage.getItem(AUTH_STORAGE_KEY) ?? "null") as Session | null;
+    return session?.user?.id ? session : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function getSyncSession() {
   if (!supabase) return null;
   if (sessionPromise) return sessionPromise;
   sessionPromise = (async () => {
     debugAuthLog("getSession:start");
-    const { data, error } = await supabase.auth.getSession();
-    if (error) throw error;
+    const stored = readStoredSession();
+    if (!isBrowserOnline()) return stored;
+    const request = supabase.auth.getSession();
+    // Renewing an expired login keeps retrying for a long time on a dead
+    // network. Start from the saved one; onAuthStateChange reports the outcome.
+    const result = stored
+      ? await Promise.race([
+          request,
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), SESSION_RENEW_TIMEOUT_MS)),
+        ])
+      : await request;
+    if (!result) return stored;
+    const { data, error } = result;
+    if (error) {
+      // supabase-js removes the saved login when the server rejects it, so one
+      // that is still there only failed to renew.
+      const remaining = readStoredSession();
+      if (remaining) return remaining;
+      throw error;
+    }
     debugAuthLog("getSession:done", { hasSession: !!data.session });
     return data.session;
   })().finally(() => {

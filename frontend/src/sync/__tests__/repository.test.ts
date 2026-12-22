@@ -617,3 +617,46 @@ describe("other sync actions", () => {
     expect(server.log.length).toBeLessThan(60);
   });
 });
+
+describe("trash clean-up", () => {
+  const purges = () => server.log.filter((entry) => entry === "rpc purge_expired_trash").length;
+  const trashSince = async (id: string, days: number) => {
+    await repo.syncedTodosApi.delete(id);
+    row("todos", id)!.updated_at = new Date(Date.now() - days * 86_400_000).toISOString();
+  };
+
+  it("removes what the server considers expired, here and there", async () => {
+    const { group, todo } = await setup();
+    const recent = await repo.syncedTodosApi.create(group.id, "Recent");
+    await trashSince(todo.id, 31);
+    await trashSince(recent.id, 5);
+    vi.resetModules();
+    repo = await import("../repository");
+    await reload();
+    expect(row("todos", todo.id)).toBeUndefined();
+    expect((await repo.syncedTrashApi.list()).todos.map((item) => item.id)).toEqual([recent.id]);
+  });
+
+  it("asks once, not on every return to the app, but again for another account", async () => {
+    await setup();
+    await reload();
+    expect(purges()).toBe(1);
+    await reload("B");
+    expect(purges()).toBe(2);
+  });
+
+  it("still syncs when the server cannot do it", async () => {
+    server.fail = (_table, op) => (op === "rpc" ? { message: "Could not find the function" } : null);
+    const { todo } = await setup();
+    expect((await repo.readSyncedSnapshot()).todos.map((item) => item.id)).toEqual([todo.id]);
+    expect(purges()).toBe(1);
+  });
+
+  it("tries again later when the network failed", async () => {
+    server.fail = (_table, op) => (op === "rpc" ? NETWORK_ERROR : null);
+    await setup();
+    server.fail = null;
+    await reload();
+    expect(purges()).toBe(3);
+  });
+});

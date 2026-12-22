@@ -13,6 +13,9 @@ export const supabase = isSupabaseSyncEnabled
         storageKey: AUTH_STORAGE_KEY,
         autoRefreshToken: true,
         detectSessionInUrl: false,
+        // Email links then carry a code that only works on the device that asked
+        // for it, instead of the login itself.
+        flowType: "pkce",
       },
       realtime: {
         params: {

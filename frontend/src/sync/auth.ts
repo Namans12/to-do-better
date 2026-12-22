@@ -39,9 +39,9 @@ function getNativeAuthParams(url: string) {
   const hashParams = new URLSearchParams(hash);
   return {
     code: parsed.searchParams.get("code"),
-    token: parsed.searchParams.get("token"),
     tokenHash: parsed.searchParams.get("token_hash") ?? hashParams.get("token_hash"),
     type: parsed.searchParams.get("type") ?? hashParams.get("type"),
+    failed: parsed.searchParams.has("error") || hashParams.has("error"),
   };
 }
 
@@ -132,33 +132,30 @@ function mapEmailOtpType(type: string | null) {
   return null;
 }
 
+/** Signs in with an email link that opened the app. False if it is not one. */
 export async function handleAuthRedirect(url: string) {
   if (!supabase || !isNativeShell()) return false;
   if (redirectPromise) return redirectPromise;
   redirectPromise = (async () => {
-    const { code, token, tokenHash, type } = getNativeAuthParams(url);
+    const { code, tokenHash, type, failed } = getNativeAuthParams(url);
     debugAuthLog("handleAuthRedirect:start", { hasCode: !!code, hasTokenHash: !!tokenHash, type });
-
-    if (code) {
-      const { error } = await supabase.auth.exchangeCodeForSession(code);
-      if (error) throw error;
-      return true;
-    }
-
     const mappedType = mapEmailOtpType(type);
+    if (!code && !(tokenHash && mappedType) && !failed) return false;
 
-    if (tokenHash && mappedType) {
-      const { error } = await supabase.auth.verifyOtp({
-        token_hash: tokenHash,
-        type: mappedType,
-      });
-      if (error) throw error;
-      return true;
+    // Any website or app can open such a link, so it must not swap the account
+    // under someone who is signed in. This also covers the system handing over
+    // the same link twice.
+    const { data } = await supabase.auth.getSession();
+    if (data.session) return false;
+
+    if (!failed) {
+      const { error } = code
+        ? await supabase.auth.exchangeCodeForSession(code)
+        : await supabase.auth.verifyOtp({ token_hash: tokenHash!, type: mappedType! });
+      if (!error) return true;
+      console.warn("Live sync could not use the sign-in link.", error);
     }
-
-    if (token && mappedType) return false;
-
-    return false;
+    throw new Error("That sign-in link did not work. It may have expired or been used already.");
   })().finally(() => {
     redirectPromise = null;
   });

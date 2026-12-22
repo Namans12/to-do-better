@@ -32,7 +32,7 @@ test("templates, task history, and graph quick add work together", async ({ page
   await dismissReminderAlarm(page);
 
   await dismissReminderAlarm(page);
-  await page.getByText(sourceGroupName, { exact: true }).click();
+  await page.locator("aside").getByText(sourceGroupName, { exact: true }).click();
   await expect(page.getByRole("heading", { name: sourceGroupName, exact: true })).toBeVisible();
 
   await dismissReminderAlarm(page);
@@ -48,6 +48,7 @@ test("templates, task history, and graph quick add work together", async ({ page
   await expect(page.getByText(todoTitle, { exact: true }).first()).toBeVisible();
   await expect(page.getByText(updatedTodoTitle, { exact: true }).first()).toBeVisible();
   await page.keyboard.press("Escape");
+  await expect(page.getByRole("heading", { name: "Task History" })).toHaveCount(0);
 
   await dismissReminderAlarm(page);
   await page.getByRole("button", { name: "Settings" }).click();
@@ -57,7 +58,7 @@ test("templates, task history, and graph quick add work together", async ({ page
   await expect(page.getByText(templateName, { exact: true })).toBeVisible();
 
   await dismissReminderAlarm(page);
-  await page.getByText(targetGroupName, { exact: true }).click();
+  await page.locator("aside").getByText(targetGroupName, { exact: true }).click();
   await page.keyboard.press("s");
   await page.getByRole("button", { name: "Apply" }).first().click();
   await page.keyboard.press("t");

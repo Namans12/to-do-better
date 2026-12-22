@@ -6,6 +6,7 @@ import { registerSW } from "virtual:pwa-register";
 import { ThemeProvider } from "./context/ThemeContext";
 import { AppProvider } from "./context/AppContext";
 import App from "./App";
+import ErrorBoundary from "./components/ErrorBoundary";
 import "./index.css";
 
 const isNativeShell =
@@ -55,34 +56,24 @@ if (import.meta.env.PROD && !isNativeShell) {
   void (isNativeShell ? clearNativeShellCaches() : clearLocalDevServiceWorkers());
 }
 
+const Mode = enableStrictMode ? StrictMode : Fragment;
+
 createRoot(document.getElementById("root")!).render(
-  enableStrictMode ? <StrictMode>
-    <ThemeProvider>
-      <AppProvider>
-        <App />
-        <Toaster
-          position="bottom-right"
-          toastOptions={{
-            className:
-              "!bg-white dark:!bg-slate-800 !text-slate-900 dark:!text-slate-100 !shadow-xl !border !border-slate-200 dark:!border-slate-700 !rounded-xl",
-            duration: 2500,
-          }}
-        />
-      </AppProvider>
-    </ThemeProvider>
-  </StrictMode> : <Fragment>
-    <ThemeProvider>
-      <AppProvider>
-        <App />
-        <Toaster
-          position="bottom-right"
-          toastOptions={{
-            className:
-              "!bg-white dark:!bg-slate-800 !text-slate-900 dark:!text-slate-100 !shadow-xl !border !border-slate-200 dark:!border-slate-700 !rounded-xl",
-            duration: 2500,
-          }}
-        />
-      </AppProvider>
-    </ThemeProvider>
-  </Fragment>
+  <Mode>
+    <ErrorBoundary fullScreen>
+      <ThemeProvider>
+        <AppProvider>
+          <App />
+          <Toaster
+            position="bottom-right"
+            toastOptions={{
+              className:
+                "!bg-white dark:!bg-slate-800 !text-slate-900 dark:!text-slate-100 !shadow-xl !border !border-slate-200 dark:!border-slate-700 !rounded-xl",
+              duration: 2500,
+            }}
+          />
+        </AppProvider>
+      </ThemeProvider>
+    </ErrorBoundary>
+  </Mode>
 );

@@ -781,6 +781,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       todos: [],
       allTodos: [],
       connections: [],
+      activeReminderAlarm: null,
       session: null,
     }));
   }, []);

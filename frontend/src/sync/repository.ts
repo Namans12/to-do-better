@@ -20,6 +20,7 @@ import {
   type PendingOperation,
   type SyncCacheSnapshot,
 } from "./idb";
+import { completionChanges, reminderAckChanges, type TodoChanges } from "./recurrence";
 import { supabase } from "./supabase";
 
 type GroupRow = Group & {
@@ -89,9 +90,19 @@ type SnapshotDraft = SyncCacheSnapshot;
 
 let memorySnapshot: SyncCacheSnapshot | null = null;
 let activeSession: Session | null = null;
+// Bumped whenever the signed-in account changes, so work started for one account
+// can tell that it must not touch the next one's data.
+let sessionEpoch = 0;
 let realtimeChannel: RealtimeChannel | null = null;
-let flushPromise: Promise<void> | null = null;
-let remoteSnapshotPromise: Promise<SyncCacheSnapshot> | null = null;
+let activeFlush: { epoch: number; promise: Promise<boolean> } | null = null;
+let flushRequested = false;
+let remoteSnapshotRequest: { epoch: number; promise: Promise<SyncCacheSnapshot> } | null = null;
+let fetchSequence = 0;
+let committedFetchSequence = 0;
+let lastTrashPurge = { epoch: -1, at: 0 };
+let lastQueuedAtMs = 0;
+const REMOTE_PAGE_SIZE = 1000;
+const REMOTE_ID_CHUNK_SIZE = 100;
 const REALTIME_REFRESH_DEBOUNCE_MS = 180;
 const MAX_CONNECTION_ITEMS = 7;
 const MAX_BRANCH_CHILDREN = 2;
@@ -111,6 +122,50 @@ function getErrorMessage(error: unknown) {
     return typeof message === "string" ? message : "";
   }
   return "";
+}
+
+/** The request never got an answer, so the change is still worth retrying. */
+function isNetworkError(error: unknown) {
+  return /failed to fetch|fetch failed|load failed|networkerror|network (error|request failed)/i.test(
+    getErrorMessage(error)
+  );
+}
+
+function isAuthError(error: unknown) {
+  return /jwt|refresh token|sign in to use live sync|live sync session has expired/i.test(
+    getErrorMessage(error)
+  );
+}
+
+function isNewerThan(candidate: string, base: string) {
+  return Date.parse(candidate) > Date.parse(base);
+}
+
+function chunk<T>(items: T[], size = REMOTE_ID_CHUNK_SIZE): T[][] {
+  const chunks: T[][] = [];
+  for (let index = 0; index < items.length; index += size) {
+    chunks.push(items.slice(index, index + size));
+  }
+  return chunks;
+}
+
+/** Reads every page of a query; the server caps how many rows one request returns. */
+async function fetchAllRows<T extends { id: string }>(
+  fetchPage: (
+    from: number,
+    to: number
+  ) => PromiseLike<{ data: unknown; error: unknown; count: number | null }>
+): Promise<T[]> {
+  const rows = new Map<string, T>();
+  let offset = 0;
+  for (;;) {
+    const { data, error, count } = await fetchPage(offset, offset + REMOTE_PAGE_SIZE - 1);
+    if (error) throw error;
+    const page = (data ?? []) as T[];
+    for (const row of page) rows.set(row.id, row);
+    offset += page.length;
+    if (page.length === 0 || offset >= (count ?? 0)) return [...rows.values()];
+  }
 }
 
 function isMissingColumnOrRelationError(error: unknown) {
@@ -171,11 +226,14 @@ async function fetchConnectionItemsForConnection(connectionId: string) {
 }
 
 async function fetchConnectionItemsForConnections(connectionIds: string[]) {
-  if (connectionIds.length === 0) return [];
-  const rows = await fetchConnectionItemsRows((query) =>
-    query.in("connection_id", connectionIds).order("position", { ascending: true })
+  const pages = await Promise.all(
+    chunk(connectionIds).map((ids) =>
+      fetchConnectionItemsRows((query) =>
+        query.in("connection_id", ids).order("position", { ascending: true })
+      )
+    )
   );
-  return rows;
+  return pages.flat();
 }
 
 async function insertConnectionItemRows(rows: ConnectionItemRow[]) {
@@ -322,9 +380,20 @@ function normalizeActivity(row: ActivityRow): ActivityLog {
   };
 }
 
-async function getSnapshot() {
+function emptySnapshot(userId?: string): SyncCacheSnapshot {
+  return { userId, groups: [], todos: [], connections: [], activity: [], lastSyncedAt: null };
+}
+
+async function getSnapshot(): Promise<SyncCacheSnapshot> {
   if (memorySnapshot) return memorySnapshot;
-  memorySnapshot = await readSyncSnapshot();
+  const epoch = sessionEpoch;
+  const userId = activeSession?.user.id;
+  if (!userId) return emptySnapshot();
+  const stored = await readSyncSnapshot();
+  if (epoch !== sessionEpoch) return getSnapshot();
+  // Another account's cache is never shown. One without an owner comes from an
+  // older version; claimUnownedCache() settles whose it is once we are online.
+  memorySnapshot ??= stored.userId && stored.userId !== userId ? emptySnapshot(userId) : stored;
   return memorySnapshot;
 }
 
@@ -336,13 +405,15 @@ async function commitSnapshot(snapshot: SyncCacheSnapshot) {
 async function mutateSnapshot(mutator: (draft: SnapshotDraft) => void) {
   const current = await getSnapshot();
   const next: SyncCacheSnapshot = {
+    ...current,
     groups: [...current.groups],
     todos: [...current.todos],
     connections: [...current.connections],
     activity: [...current.activity],
-    lastSyncedAt: current.lastSyncedAt,
   };
   mutator(next);
+  // Signed out in the meantime: there is no account to keep this for.
+  if (!activeSession) return next;
   await commitSnapshot(next);
   return next;
 }
@@ -520,6 +591,39 @@ function buildConnectionsFromSnapshotDraft(snapshot: SyncCacheSnapshot): Connect
     .filter((connection) => connection.items.length >= 2);
 }
 
+function activateSession(session: Session | null) {
+  if (session?.user.id !== activeSession?.user.id) {
+    sessionEpoch += 1;
+    memorySnapshot = null;
+  }
+  activeSession = session;
+}
+
+const SESSION_CHECK_TIMEOUT_MS = 3_000;
+
+/**
+ * Whether requests are really made as the signed-in user. Once a login expires,
+ * row-level security answers "no rows" instead of an error, which would look
+ * like every task had been deleted.
+ */
+async function isLoginValid() {
+  if (!supabase || !activeSession) return false;
+  const userId = activeSession.user.id;
+  const current = supabase.auth.getSession().then(
+    ({ data }) => data.session?.user.id === userId,
+    () => false
+  );
+  // An expired login is renewed first, which can take long on a bad network.
+  const timeout = new Promise<boolean>((resolve) => {
+    setTimeout(() => resolve(false), SESSION_CHECK_TIMEOUT_MS);
+  });
+  return Promise.race([current, timeout]);
+}
+
+async function assertLoginValid() {
+  if (!(await isLoginValid())) throw new Error("Sign in to use live sync.");
+}
+
 async function requireUserId() {
   if (!supabase) {
     throw new Error("Supabase sync is not configured.");
@@ -527,7 +631,7 @@ async function requireUserId() {
   if (!activeSession?.user.id) {
     const { data, error } = await supabase.auth.getSession();
     if (error) throw error;
-    activeSession = data.session;
+    activateSession(data.session);
   }
   const userId = activeSession?.user.id;
   if (!userId) throw new Error("Sign in to use live sync.");
@@ -536,46 +640,45 @@ async function requireUserId() {
 
 async function fetchRemoteSnapshot() {
   if (!supabase) throw new Error("Supabase sync is not configured.");
+  const sb = supabase;
   const userId = await requireUserId();
+  const epoch = sessionEpoch;
+  const sequence = ++fetchSequence;
 
-  const [groupsRes, todosRes] = await Promise.all([
-    supabase.from("groups").select("*").eq("user_id", userId).order("position", { ascending: true }),
-    supabase.from("todos").select("*").eq("user_id", userId).order("created_at", { ascending: true }),
+  // The id tie-break keeps pages stable when rows share a sort value.
+  const fetchOwnRows = <T extends { id: string }>(table: string, orderBy: string) =>
+    fetchAllRows<T>((from, to) =>
+      sb
+        .from(table)
+        .select("*", { count: "exact" })
+        .eq("user_id", userId)
+        .order(orderBy, { ascending: true })
+        .order("id", { ascending: true })
+        .range(from, to)
+    );
+
+  const [groupRows, todoRows] = await Promise.all([
+    fetchOwnRows<GroupRow>("groups", "position"),
+    fetchOwnRows<TodoRow>("todos", "created_at"),
   ]);
 
-  if (groupsRes.error) throw groupsRes.error;
-  if (todosRes.error) throw todosRes.error;
-
-  const groups = (groupsRes.data as GroupRow[])
+  const groups = groupRows
     .filter((group) => !group.deleted_at)
     .map(({ deleted_at: _deletedAt, user_id: _userId, ...group }) => group);
-  const todos = (todosRes.data as TodoRow[]).map(({ user_id: _userId, ...todo }) => todo);
-  let connections: Connection[] = [];
+  const todos = todoRows.map(({ user_id: _userId, ...todo }) => todo);
+  let connections: Connection[] | null = null;
   try {
-    const connectionsRes = await supabase
-      .from("connections")
-      .select("*")
-      .eq("user_id", userId)
-      .order("created_at", { ascending: true });
-    if (connectionsRes.error) throw connectionsRes.error;
-
-    const connectionRows = connectionsRes.data as ConnectionRow[];
-    const connectionIds = connectionRows.map((connection) => connection.id);
-
-    let itemRows: ConnectionItemRow[] = [];
-    if (connectionIds.length > 0) {
-      itemRows = await fetchConnectionItemsForConnections(connectionIds);
-    }
-
-    connections = buildConnections(
-      connectionRows,
-      itemRows,
-      todos
+    const connectionRows = (await fetchOwnRows<ConnectionRow>("connections", "created_at")).filter(
+      (connection) => !connection.deleted_at
     );
+    const itemRows = await fetchConnectionItemsForConnections(
+      connectionRows.map((connection) => connection.id)
+    );
+    connections = buildConnections(connectionRows, itemRows, todos);
   } catch (error) {
-    console.warn("Live sync connections are unavailable; continuing without them.", error);
+    console.warn("Live sync connections are unavailable; keeping the cached ones.", error);
   }
-  let activity = (memorySnapshot?.activity ?? []).slice(0, 200);
+  let activity: ActivityLog[] | null = null;
   try {
     const activityRes = await supabase
       .from("activity_logs")
@@ -592,13 +695,26 @@ async function fetchRemoteSnapshot() {
     console.warn("Live sync activity fetch failed; continuing without it.", error);
   }
 
-  const snapshot: SyncCacheSnapshot = {
-    groups,
-    todos,
-    connections,
-    activity,
-    lastSyncedAt: nowIso(),
-  };
+  // Checked after the requests, so that it covers all of them.
+  if (epoch === sessionEpoch) await assertLoginValid();
+  const pending = await readOwnPendingOperations();
+  const cached = await getSnapshot();
+  // Superseded: the account changed, or a refresh that started later is already in.
+  if (epoch !== sessionEpoch || sequence < committedFetchSequence) return cached;
+  committedFetchSequence = sequence;
+
+  const snapshot = keepPendingChanges(
+    {
+      userId,
+      groups,
+      todos,
+      connections: connections ?? cached.connections,
+      activity: activity ? mergeLocalSyncActivity(activity, cached.activity) : cached.activity,
+      lastSyncedAt: nowIso(),
+    },
+    cached,
+    pending
+  );
   await commitSnapshot(snapshot);
   debugSyncLog("snapshot:updated", {
     groups: snapshot.groups.length,
@@ -609,12 +725,63 @@ async function fetchRemoteSnapshot() {
   return snapshot;
 }
 
+// Skipped and dropped changes are only recorded on this device, so a refresh
+// must not erase the one trace of why they never synced.
+function mergeLocalSyncActivity(remote: ActivityLog[], cached: ActivityLog[]) {
+  return [...cached.filter((entry) => entry.entity_type === "sync"), ...remote]
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+    .slice(0, 200);
+}
+
+/** Lays changes that have not synced yet back over freshly fetched data. */
+function keepPendingChanges(
+  remote: SyncCacheSnapshot,
+  local: SyncCacheSnapshot,
+  pending: PendingOperation[]
+): SyncCacheSnapshot {
+  const written = new Set<string>();
+  const removed = new Set<string>();
+  for (const operation of pending) {
+    for (const key of operationKeys(operation).writes) written.add(key);
+    const id = operation.payload.id as string;
+    if (operation.kind === "group.delete") {
+      removed.add(`group:${id}`);
+      for (const todo of local.todos) if (todo.group_id === id) written.add(`todo:${todo.id}`);
+    } else if (operation.kind === "connection.delete") {
+      removed.add(`connection:${id}`);
+    } else if (operation.kind === "connection.merge" && operation.payload.mergedId) {
+      removed.add(`connection:${operation.payload.mergedId as string}`);
+    }
+  }
+
+  const overlay = <T extends { id: string }>(type: string, remoteRows: T[], localRows: T[]) => {
+    const key = (row: T) => `${type}:${row.id}`;
+    const kept = localRows.filter((row) => written.has(key(row)) && !removed.has(key(row)));
+    const keptIds = new Set(kept.map((row) => row.id));
+    return [...remoteRows.filter((row) => !keptIds.has(row.id) && !removed.has(key(row))), ...kept];
+  };
+
+  const snapshot = {
+    ...remote,
+    groups: overlay("group", remote.groups, local.groups).sort((a, b) => a.position - b.position),
+    todos: overlay("todo", remote.todos, local.todos),
+    connections: overlay("connection", remote.connections, local.connections),
+  };
+  snapshot.connections = buildConnectionsFromSnapshotDraft(snapshot);
+  return snapshot;
+}
+
 async function refreshRemoteSnapshot() {
-  if (remoteSnapshotPromise) return remoteSnapshotPromise;
-  remoteSnapshotPromise = fetchRemoteSnapshot().finally(() => {
-    remoteSnapshotPromise = null;
-  });
-  return remoteSnapshotPromise;
+  const epoch = sessionEpoch;
+  if (remoteSnapshotRequest?.epoch === epoch) return remoteSnapshotRequest.promise;
+  const request = {
+    epoch,
+    promise: fetchRemoteSnapshot().finally(() => {
+      if (remoteSnapshotRequest === request) remoteSnapshotRequest = null;
+    }),
+  };
+  remoteSnapshotRequest = request;
+  return request.promise;
 }
 
 async function maybeRefreshRemote() {
@@ -682,43 +849,175 @@ async function writeRemoteActivity(
   }
 }
 
-async function queueOperation(operation: Omit<PendingOperation, "id" | "createdAt">) {
+async function readOwnPendingOperations() {
+  const userId = activeSession?.user.id;
+  if (!userId) return [];
+  return (await readPendingOperations())
+    .filter((operation) => operation.userId === userId)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+}
+
+type VersionedTable = "groups" | "todos";
+const VERSIONED_KIND_PREFIX: Record<VersionedTable, string> = { groups: "group.", todos: "todo." };
+
+function targetsRow(operation: PendingOperation, table: VersionedTable, id: string) {
+  return operation.kind.startsWith(VERSIONED_KIND_PREFIX[table]) && operation.payload.id === id;
+}
+
+/** What a queued change writes, and what has to exist on the server before it. */
+function operationKeys({ kind, payload }: PendingOperation): { writes: string[]; needs: string[] } {
+  const [entity, action] = kind.split(".") as [string, string];
+  const todos = (ids: unknown) => ((ids as string[] | undefined) ?? []).map((id) => `todo:${id}`);
+  if (action === "reorder") {
+    const items = (payload.items as Array<{ id: string }> | undefined) ?? [];
+    return { writes: items.map((item) => `${entity}:${item.id}`), needs: [] };
+  }
+  if (entity === "todo") {
+    return {
+      writes: [`todo:${payload.id as string}`],
+      needs: kind === "todo.create" ? [`group:${payload.groupId as string}`] : [],
+    };
+  }
+  if (kind === "connection.merge") {
+    return {
+      writes: [payload.keptId, payload.mergedId].filter(Boolean).map((id) => `connection:${id as string}`),
+      needs: todos([payload.fromTodoId, payload.toTodoId]),
+    };
+  }
+  return {
+    writes: [`${entity}:${(payload.id ?? payload.connectionId) as string}`],
+    needs: entity === "connection" ? todos(payload.todoIds ?? (payload.todoId ? [payload.todoId] : [])) : [],
+  };
+}
+
+async function queueOperation(
+  operation: Pick<PendingOperation, "kind" | "payload">,
+  // For edits of an existing row: the version the user was looking at.
+  target?: { table: VersionedTable; updatedAt?: string }
+) {
+  const userId = await requireUserId();
+  const pending = await readOwnPendingOperations();
+  const payload = { ...operation.payload };
+  if (target) {
+    // After the first queued edit the cached updated_at is this device's clock,
+    // not a server version, so later edits share the first one's base. Replay
+    // moves it forward as each edit lands (see adoptServerVersions).
+    const earlier = pending
+      .filter((item) => targetsRow(item, target.table, payload.id as string))
+      .at(-1);
+    payload.baseUpdatedAt = earlier ? earlier.payload.baseUpdatedAt : target.updatedAt;
+  }
+  // Replay follows createdAt, so it has to increase even within a millisecond.
+  const lastPendingMs = Date.parse(pending.at(-1)?.createdAt ?? "") || 0;
+  lastQueuedAtMs = Math.max(Date.now(), lastQueuedAtMs + 1, lastPendingMs + 1);
   const queued: PendingOperation = {
     id: crypto.randomUUID(),
-    createdAt: nowIso(),
-    ...operation,
+    kind: operation.kind,
+    payload,
+    createdAt: new Date(lastQueuedAtMs).toISOString(),
+    userId,
   };
   await writePendingOperation(queued);
   return queued;
 }
 
-async function resolveConflictIfStale(
-  table: "groups" | "todos" | "connections",
-  id: string,
-  baseUpdatedAt?: string
+/**
+ * Records the server's version of rows we just wrote, both in the cache and as
+ * the base of edits still queued behind that write. `previous` is the version
+ * the write replaced: a queued edit based on something older has a genuine
+ * conflict and keeps its base so that it is still detected.
+ */
+async function adoptServerVersions(
+  table: VersionedTable,
+  versions: Map<string, { version: string; previous?: string }>
 ) {
-  if (!supabase || !baseUpdatedAt) return false;
-  const { data, error } = await supabase
-    .from(table)
-    .select("updated_at")
-    .eq("id", id)
-    .maybeSingle();
-  if (error) throw error;
-  const remoteUpdatedAt = data?.updated_at as string | undefined;
-  if (!remoteUpdatedAt) return false;
-  if (remoteUpdatedAt > baseUpdatedAt) {
-    await mutateSnapshot((snapshot) => {
-      appendLocalActivity(snapshot, {
-        entityType: "sync",
-        entityId: id,
-        action: "conflict_skipped",
-        summary: `Skipped an offline ${table.slice(0, -1)} change because a newer remote version already exists.`,
-        payload: { table, id, baseUpdatedAt, remoteUpdatedAt },
-      });
+  if (versions.size === 0) return;
+  for (const operation of await readOwnPendingOperations()) {
+    const id = operation.payload.id as string;
+    const written = versions.get(id);
+    if (!written || !targetsRow(operation, table, id)) continue;
+    const base = operation.payload.baseUpdatedAt as string | undefined;
+    if (base && written.previous && isNewerThan(written.previous, base)) continue;
+    await writePendingOperation({
+      ...operation,
+      payload: { ...operation.payload, baseUpdatedAt: written.version },
     });
-    return true;
   }
-  return false;
+  const withVersion = <T extends { id: string; updated_at: string }>(rows: T[]) =>
+    rows.map((row) => {
+      const written = versions.get(row.id);
+      return written ? { ...row, updated_at: written.version } : row;
+    });
+  await mutateSnapshot((draft) => {
+    if (table === "groups") draft.groups = withVersion(draft.groups);
+    else draft.todos = withVersion(draft.todos);
+  });
+}
+
+/**
+ * Replays a queued edit unless another device changed the row after the version
+ * it was based on. `isApplied` recognises our own write whose response was lost.
+ */
+async function replayEdit(
+  table: VersionedTable,
+  operation: PendingOperation,
+  isApplied: (row: Record<string, unknown>) => boolean,
+  apply: () => Promise<string | undefined | void>
+) {
+  if (!supabase) return;
+  const id = operation.payload.id as string;
+  const baseUpdatedAt = operation.payload.baseUpdatedAt as string | undefined;
+  if (baseUpdatedAt) {
+    const { data, error } = await supabase.from(table).select("*").eq("id", id).maybeSingle();
+    if (error) throw error;
+    const row = data as Record<string, unknown> | null;
+    const remoteUpdatedAt = row?.updated_at as string | undefined;
+    if (!row || (remoteUpdatedAt && isNewerThan(remoteUpdatedAt, baseUpdatedAt))) {
+      if (row && isApplied(row)) {
+        await adoptServerVersions(table, new Map([[id, { version: remoteUpdatedAt! }]]));
+        return;
+      }
+      if (!row) await assertLoginValid();
+      await mutateSnapshot((snapshot) => {
+        if (row && row.user_id === snapshot.userId) showServerRow(snapshot, table, row);
+        appendLocalActivity(snapshot, {
+          entityType: "sync",
+          entityId: id,
+          action: "conflict_skipped",
+          summary: row
+            ? `Skipped an offline ${table.slice(0, -1)} change because a newer remote version already exists.`
+            : `Skipped an offline ${table.slice(0, -1)} change because it was deleted on another device.`,
+          payload: { table, id, baseUpdatedAt, remoteUpdatedAt, skipped: operation.payload },
+        });
+      });
+      return;
+    }
+  }
+  const version = await apply();
+  if (version) await adoptServerVersions(table, new Map([[id, { version }]]));
+}
+
+function showServerRow(snapshot: SnapshotDraft, table: VersionedTable, row: Record<string, unknown>) {
+  if (table === "todos") {
+    const { user_id: _userId, ...todo } = row as unknown as TodoRow;
+    snapshot.todos = snapshot.todos.map((item) => (item.id === todo.id ? todo : item));
+    return;
+  }
+  const { user_id: _userId, deleted_at: deletedAt, ...group } = row as unknown as GroupRow;
+  snapshot.groups = snapshot.groups.filter((item) => item.id !== group.id);
+  if (!deletedAt) snapshot.groups = [...snapshot.groups, group].sort((a, b) => a.position - b.position);
+}
+
+function rowMatches(row: Record<string, unknown>, changes: Record<string, unknown>) {
+  return Object.entries(changes).every(([key, value]) => {
+    if (key === "completed_at" || key === "updated_at") return true;
+    const current = row[key] ?? null;
+    const expected = value ?? null;
+    if (key.endsWith("_at") && typeof current === "string" && typeof expected === "string") {
+      return Date.parse(current) === Date.parse(expected);
+    }
+    return current === expected;
+  });
 }
 
 async function withOfflineFallback<T>(
@@ -728,13 +1027,21 @@ async function withOfflineFallback<T>(
   if (!isBrowserOnline()) {
     return fallback();
   }
+  if ((await readOwnPendingOperations()).length > 0) {
+    // Earlier changes are still waiting. Going straight to the server would
+    // overtake them (e.g. editing a task that has not been created there yet).
+    const result = await fallback();
+    void flushPendingOperations();
+    return result;
+  }
+  if (activeSession && !(await isLoginValid())) {
+    // Kept for when the login works again; the server would ignore it now.
+    return fallback();
+  }
   try {
     return await operation();
   } catch (error) {
-    if (
-      error instanceof TypeError ||
-      (error instanceof Error && /network|fetch/i.test(error.message))
-    ) {
+    if (isNetworkError(error)) {
       return fallback();
     }
     throw error;
@@ -853,6 +1160,23 @@ async function remoteRemoveTodoFromConnection(todoId: string) {
   await remoteCleanupConnection(connectionId);
 }
 
+async function remoteRemoveTodosFromConnections(todoIds: string[]) {
+  if (!supabase) return;
+  const connectionIds = new Set<string>();
+  for (const ids of chunk(todoIds)) {
+    const { data, error } = await supabase
+      .from("connection_items")
+      .select("connection_id")
+      .in("todo_id", ids);
+    if (error) throw error;
+    if (!data?.length) continue;
+    for (const row of data) connectionIds.add(row.connection_id as string);
+    const { error: deleteError } = await supabase.from("connection_items").delete().in("todo_id", ids);
+    if (deleteError) throw deleteError;
+  }
+  for (const connectionId of connectionIds) await remoteCleanupConnection(connectionId);
+}
+
 async function remoteBuildConnection(connectionId: string) {
   const snapshot = await fetchRemoteSnapshot();
   const connection = snapshot.connections.find((item) => item.id === connectionId);
@@ -871,11 +1195,12 @@ async function createGroupRemote(name: string, id: string = crypto.randomUUID())
   // before its queue entry was deleted. Treat that as success instead of failing
   // the name-uniqueness check against the row we ourselves created.
   {
-    const { data: existingById } = await supabase
+    const { data: existingById, error: existingError } = await supabase
       .from("groups")
       .select("id,name,position,created_at,updated_at")
       .eq("id", id)
       .maybeSingle();
+    if (existingError) throw existingError;
     if (existingById) {
       return {
         id,
@@ -887,7 +1212,6 @@ async function createGroupRemote(name: string, id: string = crypto.randomUUID())
     }
   }
   const snapshot = await getSnapshot();
-  assertNoDuplicateGroupName(snapshot.groups, normalizedName);
   const { data: remoteGroups, error: remoteGroupsError } = await supabase
     .from("groups")
     .select("id,name")
@@ -902,7 +1226,8 @@ async function createGroupRemote(name: string, id: string = crypto.randomUUID())
       "A group with this name already exists (including in Trash). Restore or permanently delete it first."
     );
   }
-  const position = snapshot.groups.length;
+  // On replay the group is already in the local snapshot.
+  const position = snapshot.groups.find((group) => group.id === id)?.position ?? snapshot.groups.length;
   const timestamp = nowIso();
   const row: GroupRow = {
     id,
@@ -962,25 +1287,52 @@ async function updateGroupRemote(id: string, name: string) {
     );
   }
   const timestamp = nowIso();
-  const { error } = await supabase
+  const { data: updated, error } = await supabase
     .from("groups")
     .update({ name: normalizedName, updated_at: timestamp })
-    .eq("id", id);
+    .eq("id", id)
+    .select("updated_at")
+    .maybeSingle();
   if (error) throw toRepositoryError("rename the group", error);
+  if (!updated) throw new Error("Group not found.");
   await writeRemoteActivity("group", id, "updated", `Renamed group to "${normalizedName}".`, {
     name: normalizedName,
   });
+  return updated.updated_at as string;
 }
 
-async function reorderGroupsRemote(items: Array<{ id: string; position: number }>) {
+async function reorderRemote(table: VersionedTable, items: Array<{ id: string; position: number }>) {
   if (!supabase) throw new Error("Supabase sync is not configured.");
-  for (const item of items) {
-    const { error } = await supabase
-      .from("groups")
-      .update({ position: item.position, updated_at: nowIso() })
-      .eq("id", item.id);
-    if (error) throw error;
+  const sb = supabase;
+  const positions = new Map(items.map((item) => [item.id, item.position]));
+  const versions = new Map<string, { version: string; previous?: string }>();
+  let failure: unknown = null;
+  for (const ids of chunk([...positions.keys()])) {
+    const current = await sb.from(table).select("id,position,updated_at").in("id", ids);
+    if (current.error) throw current.error;
+    await Promise.all(
+      (current.data ?? [])
+        .filter((row) => row.position !== positions.get(row.id as string))
+        .map(async (row) => {
+          const { data, error } = await sb
+            .from(table)
+            .update({ position: positions.get(row.id as string), updated_at: nowIso() })
+            .eq("id", row.id)
+            .select("updated_at")
+            .maybeSingle();
+          if (error) failure ??= error;
+          else if (data) {
+            versions.set(row.id as string, {
+              version: data.updated_at as string,
+              previous: row.updated_at as string,
+            });
+          }
+        })
+    );
   }
+  // Even when some rows failed, the others did change on the server.
+  await adoptServerVersions(table, versions);
+  if (failure) throw failure;
 }
 
 async function createTodoRemote(
@@ -1000,18 +1352,18 @@ async function createTodoRemote(
   // Idempotent replay: if a previous attempt already inserted this row by client
   // id, return it instead of failing the title-uniqueness check.
   {
-    const { data: existingById } = await supabase
+    const { data: existingById, error: existingError } = await supabase
       .from("todos")
       .select("*")
       .eq("id", id)
       .maybeSingle();
+    if (existingError) throw existingError;
     if (existingById) {
       const { user_id: _existingUserId, ...existingTodo } = existingById as TodoRow;
       return existingTodo;
     }
   }
   const snapshot = await getSnapshot();
-  assertNoDuplicateTodoTitle(snapshot.todos, groupId, normalizedTitle);
   const { data: remoteTodos, error: remoteTodosError } = await supabase
     .from("todos")
     .select("id,title")
@@ -1027,7 +1379,8 @@ async function createTodoRemote(
     throw new Error("A to-do with this title already exists in this group");
   }
   const groupTodos = snapshot.todos.filter((todo) => todo.group_id === groupId && !todo.deleted_at);
-  const position = groupTodos.length;
+  // On replay the task is already in the local snapshot.
+  const position = snapshot.todos.find((todo) => todo.id === id)?.position ?? groupTodos.length;
   const timestamp = nowIso();
   const row: TodoRow = {
     id,
@@ -1079,7 +1432,7 @@ async function updateTodoRemote(id: string, data: Record<string, unknown>) {
   if (!supabase) throw new Error("Supabase sync is not configured.");
   const { data: currentTodo, error: currentTodoError } = await supabase
     .from("todos")
-    .select("id,user_id,group_id,title,deleted_at")
+    .select("*")
     .eq("id", id)
     .maybeSingle();
   if (currentTodoError) throw toRepositoryError("update the task", currentTodoError);
@@ -1116,46 +1469,82 @@ async function updateTodoRemote(id: string, data: Record<string, unknown>) {
   if ("recurrence_rule" in patch) {
     patch.recurrence_enabled = patch.recurrence_rule ? 1 : 0;
   }
-  const { error } = await supabase.from("todos").update(patch).eq("id", id);
+  const { data: updated, error } = await supabase
+    .from("todos")
+    .update(patch)
+    .eq("id", id)
+    .select("*")
+    .maybeSingle();
   if (error) throw toRepositoryError("update the task", error);
+  if (!updated) throw new Error("Task not found.");
   await writeRemoteActivity("todo", id, "updated", "Updated task details.", patch);
+  const { user_id: _userId, ...todo } = updated as TodoRow;
+  return todo;
 }
 
-async function toggleTodoRemote(id: string) {
+function assertNotBlocked(snapshot: SyncCacheSnapshot, id: string) {
+  const connection = snapshot.connections.find((item) =>
+    item.items.some((connectionItem) => connectionItem.todo_id === id)
+  );
+  if (connection?.kind !== "dependency") return;
+  const firstIncomplete = connection.items.find((item) => item.is_completed !== 1);
+  if (firstIncomplete && firstIncomplete.todo_id !== id) {
+    throw new Error("This dependency task is still blocked by an earlier step.");
+  }
+}
+
+function isInConnection(snapshot: SyncCacheSnapshot, id: string) {
+  return snapshot.connections.some((connection) => connection.items.some((item) => item.todo_id === id));
+}
+
+async function setTodoCompletionRemote(
+  id: string,
+  completed: boolean,
+  // Changes worked out when the user acted offline; replayed exactly as shown.
+  queuedChanges?: TodoChanges
+) {
   if (!supabase) throw new Error("Supabase sync is not configured.");
   const { data, error } = await supabase.from("todos").select("*").eq("id", id).maybeSingle();
   if (error) throw error;
   if (!data) throw new Error("Task not found.");
+  const current = data as TodoRow;
 
-  const todo = data as TodoRow;
-  if (todo.is_completed !== 1) {
+  let changes = queuedChanges;
+  if (!changes) {
     const snapshot = await maybeRefreshRemote();
-    const connection = snapshot.connections.find((item) =>
-      item.items.some((connectionItem) => connectionItem.todo_id === id)
-    );
-    if (connection?.kind === "dependency") {
-      const incompleteBefore = connection.items.find((item) => item.is_completed !== 1);
-      if (incompleteBefore && incompleteBefore.todo_id !== id) {
-        throw new Error("This dependency task is still blocked by an earlier step.");
-      }
-    }
+    if (completed) assertNotBlocked(snapshot, id);
+    changes = completionChanges(current, completed, isInConnection(snapshot, id));
   }
-
-  const nextCompleted = todo.is_completed === 1 ? 0 : 1;
-  const patch = {
-    is_completed: nextCompleted,
-    completed_at: nextCompleted ? nowIso() : null,
-    updated_at: nowIso(),
-  };
-  const { error: updateError } = await supabase.from("todos").update(patch).eq("id", id);
+  const patch = { ...changes, updated_at: nowIso() };
+  const { data: updated, error: updateError } = await supabase
+    .from("todos")
+    .update(patch)
+    .eq("id", id)
+    .select("*")
+    .maybeSingle();
   if (updateError) throw updateError;
+  if (!updated) throw new Error("Task not found.");
+  const rolledForward = completed && changes.is_completed === 0;
   await writeRemoteActivity(
     "todo",
     id,
-    nextCompleted ? "completed" : "reopened",
-    nextCompleted ? `Completed "${todo.title}".` : `Reopened "${todo.title}".`,
+    completed ? "completed" : "reopened",
+    rolledForward
+      ? `Completed "${current.title}" and moved it to its next date.`
+      : completed
+      ? `Completed "${current.title}".`
+      : `Reopened "${current.title}".`,
     patch
   );
+  const { user_id: _userId, ...todo } = updated as TodoRow;
+  return todo;
+}
+
+async function fetchTodoRow(id: string) {
+  if (!supabase) throw new Error("Supabase sync is not configured.");
+  const { data, error } = await supabase.from("todos").select("*").eq("id", id).maybeSingle();
+  if (error) throw error;
+  return data as TodoRow | null;
 }
 
 async function deleteTodoRemote(id: string) {
@@ -1165,17 +1554,6 @@ async function deleteTodoRemote(id: string) {
   const { error } = await supabase.from("todos").update(patch).eq("id", id);
   if (error) throw error;
   await writeRemoteActivity("todo", id, "deleted", "Moved task to trash.", patch);
-}
-
-async function reorderTodosRemote(items: Array<{ id: string; position: number }>) {
-  if (!supabase) throw new Error("Supabase sync is not configured.");
-  for (const item of items) {
-    const { error } = await supabase
-      .from("todos")
-      .update({ position: item.position, updated_at: nowIso() })
-      .eq("id", item.id);
-    if (error) throw error;
-  }
 }
 
 async function createConnectionRemote(
@@ -1190,16 +1568,16 @@ async function createConnectionRemote(
   // Idempotent replay: if this connection was already created by a prior attempt
   // (by client id), return it rather than failing the one-connection-per-task rule
   // against the very items we already linked.
-  {
-    const { data: existingConnection } = await supabase
-      .from("connections")
-      .select("id")
-      .eq("id", id)
-      .is("deleted_at", null)
-      .maybeSingle();
-    if (existingConnection) {
-      return remoteBuildConnection(id);
-    }
+  const { data: existingConnection, error: existingConnectionError } = await supabase
+    .from("connections")
+    .select("id")
+    .eq("id", id)
+    .is("deleted_at", null)
+    .maybeSingle();
+  if (existingConnectionError) throw existingConnectionError;
+  // Without items, the earlier attempt stopped halfway; finish it below.
+  if (existingConnection && (await fetchConnectionItemsForConnection(id)).length > 0) {
+    return remoteBuildConnection(id);
   }
   const existing = await Promise.all(todoIds.map((todoId) => findConnectionRowByTodoId(todoId)));
   if (existing.some(Boolean)) {
@@ -1216,8 +1594,10 @@ async function createConnectionRemote(
     updated_at: timestamp,
     deleted_at: null,
   };
-  const { error } = await supabase.from("connections").insert(row);
-  if (error) throw error;
+  if (!existingConnection) {
+    const { error } = await supabase.from("connections").insert(row);
+    if (error) throw error;
+  }
   const itemRows: ConnectionItemRow[] = todoIds.map((todoId, index) => ({
     id: crypto.randomUUID(),
     connection_id: id,
@@ -1263,6 +1643,7 @@ async function addConnectionItemRemote(connectionId: string, todoId: string, par
     parent_todo_id: item.parent_todo_id,
     position: item.position,
   }));
+  ensureConnectionSizeAllowed(connectionRow.kind as ConnectionKind, items.length + 1);
   let nextPosition = ((items[items.length - 1]?.position as number | undefined) ?? -1) + 1;
   let normalizedParentTodoId: string | null = null;
 
@@ -1321,7 +1702,6 @@ async function addConnectionItemRemote(connectionId: string, todoId: string, par
     }
   }
 
-  ensureConnectionSizeAllowed(connectionRow.kind as ConnectionKind, items.length + 1);
   await insertConnectionItemRows([{
     id: crypto.randomUUID(),
     connection_id: connectionId,
@@ -1417,12 +1797,16 @@ async function mergeConnectionsRemote(fromTodoId: string, toTodoId: string) {
     primary.kind
   );
 
-  await supabase.from("connection_items").delete().eq("connection_id", primary.id);
-  await supabase.from("connection_items").delete().eq("connection_id", secondary.id);
-  await supabase
+  const { error: unlinkError } = await supabase
+    .from("connection_items")
+    .delete()
+    .in("connection_id", [primary.id, secondary.id]);
+  if (unlinkError) throw unlinkError;
+  const { error: retireError } = await supabase
     .from("connections")
     .update({ deleted_at: nowIso(), updated_at: nowIso() })
     .eq("id", secondary.id);
+  if (retireError) throw retireError;
 
   const rows: ConnectionItemRow[] = allTodoIds.map((todoId, index) => ({
     id: crypto.randomUUID(),
@@ -1461,7 +1845,11 @@ async function cutConnectionRemote(connectionId: string, fromTodoId: string, toT
   const left = items.slice(0, splitIndex);
   const right = items.slice(splitIndex);
 
-  await supabase.from("connection_items").delete().eq("connection_id", connectionId);
+  const { error: unlinkError } = await supabase
+    .from("connection_items")
+    .delete()
+    .eq("connection_id", connectionId);
+  if (unlinkError) throw unlinkError;
   if (left.length >= 2) {
     await insertConnectionItemRows(
       left.map((item, index) => ({
@@ -1563,50 +1951,74 @@ async function deleteConnectionRemote(id: string) {
 }
 
 async function applyQueuedOperation(operation: PendingOperation) {
+  const { payload } = operation;
+  const id = payload.id as string;
   switch (operation.kind) {
-    case "group.create":
-      await createGroupRemote(operation.payload.name as string, operation.payload.id as string);
+    case "group.create": {
+      const group = await createGroupRemote(payload.name as string, id);
+      await adoptServerVersions("groups", new Map([[id, { version: group.updated_at }]]));
       return;
-    case "group.update":
-      if (await resolveConflictIfStale("groups", operation.payload.id as string, operation.payload.baseUpdatedAt as string | undefined)) return;
-      await updateGroupRemote(operation.payload.id as string, operation.payload.name as string);
+    }
+    case "group.update": {
+      const name = payload.name as string;
+      await replayEdit("groups", operation, (row) => row.name === name, () => updateGroupRemote(id, name));
       return;
+    }
     case "group.delete":
-      if (await resolveConflictIfStale("groups", operation.payload.id as string, operation.payload.baseUpdatedAt as string | undefined)) return;
-      await remoteGroupDelete(operation.payload.id as string);
+      await replayEdit("groups", operation, (row) => !!row.deleted_at, () => remoteGroupDelete(id));
       return;
     case "group.reorder":
-      await reorderGroupsRemote(operation.payload.items as Array<{ id: string; position: number }>);
+      await reorderRemote("groups", payload.items as Array<{ id: string; position: number }>);
       return;
-    case "todo.create":
-      await createTodoRemote(
-        operation.payload.groupId as string,
-        operation.payload.title as string,
-        operation.payload.description as string | undefined,
-        operation.payload.options as Record<string, unknown> | undefined,
-        operation.payload.id as string
+    case "todo.create": {
+      const todo = await createTodoRemote(
+        payload.groupId as string,
+        payload.title as string,
+        payload.description as string | undefined,
+        payload.options as Record<string, unknown> | undefined,
+        id
+      );
+      await adoptServerVersions("todos", new Map([[id, { version: todo.updated_at }]]));
+      return;
+    }
+    case "todo.update": {
+      const data = payload.data as Record<string, unknown>;
+      await replayEdit(
+        "todos",
+        operation,
+        (row) => rowMatches(row, data),
+        async () => (await updateTodoRemote(id, data)).updated_at
       );
       return;
-    case "todo.update":
-      if (await resolveConflictIfStale("todos", operation.payload.id as string, operation.payload.baseUpdatedAt as string | undefined)) return;
-      await updateTodoRemote(operation.payload.id as string, operation.payload.data as Record<string, unknown>);
+    }
+    case "todo.toggleComplete": {
+      const changes = payload.changes as TodoChanges | undefined;
+      // Entries queued by older versions only say "toggle", so the target state
+      // is the opposite of what the server has.
+      const completed = changes
+        ? (payload.completed as boolean)
+        : (await fetchTodoRow(id))?.is_completed !== 1;
+      await replayEdit(
+        "todos",
+        operation,
+        (row) => !!changes && rowMatches(row, changes),
+        async () => (await setTodoCompletionRemote(id, completed, changes)).updated_at
+      );
       return;
-    case "todo.toggleComplete":
-      if (await resolveConflictIfStale("todos", operation.payload.id as string, operation.payload.baseUpdatedAt as string | undefined)) return;
-      await toggleTodoRemote(operation.payload.id as string);
-      return;
+    }
     case "todo.delete":
-      if (await resolveConflictIfStale("todos", operation.payload.id as string, operation.payload.baseUpdatedAt as string | undefined)) return;
-      await deleteTodoRemote(operation.payload.id as string);
+      await replayEdit("todos", operation, (row) => !!row.deleted_at, () => deleteTodoRemote(id));
       return;
     case "todo.reorder":
-      await reorderTodosRemote(operation.payload.items as Array<{ id: string; position: number }>);
+      await reorderRemote("todos", payload.items as Array<{ id: string; position: number }>);
       return;
     case "todo.ackReminder":
-      if (await resolveConflictIfStale("todos", operation.payload.id as string, operation.payload.baseUpdatedAt as string | undefined)) return;
-      await updateTodoRemote(operation.payload.id as string, {
-        reminder_at: null,
-      });
+      await replayEdit(
+        "todos",
+        operation,
+        (row) => row.reminder_at == null,
+        async () => (await updateTodoRemote(id, { reminder_at: null })).updated_at
+      );
       return;
     case "connection.create":
       await createConnectionRemote(
@@ -1617,8 +2029,7 @@ async function applyQueuedOperation(operation: PendingOperation) {
       );
       return;
     case "connection.update":
-      if (await resolveConflictIfStale("connections", operation.payload.id as string, operation.payload.baseUpdatedAt as string | undefined)) return;
-      await updateConnectionRemote(operation.payload.id as string, operation.payload.data as Record<string, unknown>);
+      await updateConnectionRemote(id, payload.data as Record<string, unknown>);
       return;
     case "connection.addItem":
       await addConnectionItemRemote(
@@ -1650,6 +2061,9 @@ async function applyQueuedOperation(operation: PendingOperation) {
 }
 
 const MAX_OPERATION_ATTEMPTS = 5;
+// Failures in quick succession count once, so a short server outage can't use up
+// every attempt.
+const ATTEMPT_INTERVAL_MS = 60_000;
 
 function describeSyncError(error: unknown): string {
   if (error instanceof Error) return error.message;
@@ -1661,70 +2075,207 @@ function describeSyncError(error: unknown): string {
   }
 }
 
-export async function flushPendingOperations() {
-  if (!supabase || !activeSession || !isBrowserOnline()) return;
-  if (flushPromise) return flushPromise;
-  flushPromise = (async () => {
-    const operations = (await readPendingOperations()).sort((a, b) => {
-      if (a.createdAt === b.createdAt) return a.id.localeCompare(b.id);
-      return a.createdAt.localeCompare(b.createdAt);
+async function recordFailedAttempt(operation: PendingOperation, error: unknown) {
+  const sinceLast = Date.now() - (Date.parse(operation.lastAttemptAt ?? "") || 0);
+  if (sinceLast < ATTEMPT_INTERVAL_MS) return false;
+  const attempts = (operation.attempts ?? 0) + 1;
+  if (attempts < MAX_OPERATION_ATTEMPTS) {
+    await writePendingOperation({ ...operation, attempts, lastAttemptAt: nowIso() });
+    return false;
+  }
+  // Poison operation: drop it, and leave a local trace of what never synced.
+  await deletePendingOperation(operation.id);
+  await mutateSnapshot((snapshot) => {
+    appendLocalActivity(snapshot, {
+      entityType: "sync",
+      entityId: operation.id,
+      action: "operation_dropped",
+      summary: `Dropped a queued ${operation.kind} change after ${attempts} failed sync attempts.`,
+      payload: {
+        kind: operation.kind,
+        attempts,
+        error: describeSyncError(error),
+        dropped: operation.payload,
+      },
     });
-    let appliedCount = 0;
-    for (const operation of operations) {
-      try {
-        await applyQueuedOperation(operation);
-        await deletePendingOperation(operation.id);
-        appliedCount += 1;
-      } catch (error) {
-        const attempts = (operation.attempts ?? 0) + 1;
-        if (attempts >= MAX_OPERATION_ATTEMPTS) {
-          // Poison operation: drop it so it can't block the rest of the queue,
-          // and leave a local trace of why the change never synced.
-          await deletePendingOperation(operation.id);
-          await mutateSnapshot((snapshot) => {
-            appendLocalActivity(snapshot, {
-              entityType: "sync",
-              entityId: operation.id,
-              action: "operation_dropped",
-              summary: `Dropped a queued ${operation.kind} change after ${attempts} failed sync attempts.`,
-              payload: { kind: operation.kind, attempts, error: describeSyncError(error) },
-            });
-          });
-          continue;
-        }
-        // Transient failure: record the attempt and stop this pass so dependent
-        // operations keep their relative order. The next flush retries from here.
-        await writePendingOperation({ ...operation, attempts });
-        break;
-      }
-    }
-    if (appliedCount > 0) {
-      await refreshRemoteSnapshot();
-    }
-  })().finally(() => {
-    flushPromise = null;
   });
-  return flushPromise;
+  return true;
+}
+
+/** Replays queued changes in order. Returns whether the queue changed. */
+async function drainQueue(epoch: number, attempted: Set<string>) {
+  const blocked = new Set<string>();
+  let changed = false;
+  while (epoch === sessionEpoch && isBrowserOnline()) {
+    // Read again every time: replaying a change updates the ones behind it, and
+    // the user may be adding more.
+    const operation = (await readOwnPendingOperations()).find((item) => !attempted.has(item.id));
+    if (!operation || epoch !== sessionEpoch) break;
+    attempted.add(operation.id);
+    const { writes, needs } = operationKeys(operation);
+    if ([...writes, ...needs].some((key) => blocked.has(key))) {
+      for (const key of writes) blocked.add(key);
+      continue;
+    }
+    try {
+      await assertLoginValid();
+      await applyQueuedOperation(operation);
+      // Without a valid login, updates match no rows and still "succeed".
+      await assertLoginValid();
+      await deletePendingOperation(operation.id);
+      changed = true;
+    } catch (error) {
+      // Not this change's fault, so nothing behind it would get through either.
+      if (epoch !== sessionEpoch || isNetworkError(error) || isAuthError(error)) break;
+      if (!(await isLoginValid())) break;
+      if (await recordFailedAttempt(operation, error)) changed = true;
+      // Only changes that build on this one have to wait for it.
+      for (const key of writes) blocked.add(key);
+    }
+  }
+  return changed;
+}
+
+// Two open tabs share one queue and must not replay it at the same time.
+function withQueueLock<T>(task: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+  return locks ? (locks.request("nodes-sync-queue", task) as Promise<T>) : task();
+}
+
+async function flushQueue(): Promise<boolean> {
+  if (!supabase || !activeSession || !isBrowserOnline()) return false;
+  const epoch = sessionEpoch;
+  if (activeFlush?.epoch === epoch) {
+    flushRequested = true;
+    return activeFlush.promise;
+  }
+  const previous = activeFlush?.promise;
+  const run = async () => {
+    await previous?.catch(() => undefined);
+    return withQueueLock(async () => {
+      const attempted = new Set<string>();
+      let changed = false;
+      do {
+        flushRequested = false;
+        changed = (await drainQueue(epoch, attempted)) || changed;
+      } while (flushRequested && epoch === sessionEpoch);
+      // A refresh already under way may have read the server before our writes.
+      if (changed) remoteSnapshotRequest = null;
+      return changed;
+    });
+  };
+  const flush = {
+    epoch,
+    promise: run().finally(() => {
+      if (activeFlush === flush) activeFlush = null;
+    }),
+  };
+  activeFlush = flush;
+  return flush.promise;
+}
+
+export async function flushPendingOperations() {
+  try {
+    if (await flushQueue()) await refreshRemoteSnapshot();
+  } catch (error) {
+    // Callers run this in the background; the queue is kept for the next try.
+    console.warn("Live sync could not send queued changes yet.", error);
+  }
+}
+
+/**
+ * Older versions did not record whose cache and queued changes these are. Claim
+ * them only if the server confirms that this account owns what they refer to;
+ * otherwise hide the cache and leave the changes queued for their owner.
+ */
+async function claimUnownedCache() {
+  if (!supabase || !activeSession || !isBrowserOnline()) return;
+  const epoch = sessionEpoch;
+  const userId = activeSession.user.id;
+  const stored = await readSyncSnapshot();
+  const unownedOperations = (await readPendingOperations()).filter((operation) => !operation.userId);
+  const hasUnownedCache = !stored.userId && (stored.groups.length > 0 || stored.todos.length > 0);
+  if (!hasUnownedCache && unownedOperations.length === 0) return;
+
+  const ids: Record<VersionedTable, Set<string>> = { groups: new Set(), todos: new Set() };
+  if (hasUnownedCache) for (const group of stored.groups) ids.groups.add(group.id);
+  for (const operation of unownedOperations) {
+    const { writes, needs } = operationKeys(operation);
+    for (const key of [...writes, ...needs]) {
+      if (key.startsWith("group:")) ids.groups.add(key.slice("group:".length));
+      if (key.startsWith("todo:")) ids.todos.add(key.slice("todo:".length));
+    }
+  }
+  let owned = false;
+  for (const table of ["groups", "todos"] as const) {
+    for (const idChunk of chunk([...ids[table]])) {
+      if (owned) break;
+      const { data, error } = await supabase
+        .from(table)
+        .select("id")
+        .eq("user_id", userId)
+        .in("id", idChunk)
+        .limit(1);
+      if (error) throw error;
+      owned = (data ?? []).length > 0;
+    }
+  }
+  if (epoch !== sessionEpoch) return;
+  if (owned) {
+    for (const operation of unownedOperations) await writePendingOperation({ ...operation, userId });
+    if (hasUnownedCache) await commitSnapshot({ ...stored, userId });
+  } else if (hasUnownedCache) {
+    await commitSnapshot(emptySnapshot(userId));
+  }
+}
+
+const TRASH_PURGE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+/** Has the server delete what has been in the trash for 30 days. */
+async function purgeExpiredTrash() {
+  if (!supabase) return;
+  const epoch = sessionEpoch;
+  if (lastTrashPurge.epoch === epoch && Date.now() - lastTrashPurge.at < TRASH_PURGE_INTERVAL_MS) return;
+  const { error } = await supabase.rpc("purge_expired_trash");
+  if (error) {
+    // Housekeeping must not hold up syncing. The function is missing until
+    // supabase/schema.sql has been run again.
+    console.warn("Live sync could not clear out old trash.", error);
+    if (isNetworkError(error)) return;
+  }
+  lastTrashPurge = { epoch, at: Date.now() };
 }
 
 export function setSyncSession(session: Session | null) {
-  activeSession = session;
+  activateSession(session);
 }
 
+/**
+ * Brings the cache up to date for an account. `null` means the user signed out:
+ * their data is removed from this device, except changes that never synced,
+ * which stay queued under their account until they sign in again.
+ */
 export async function primeSyncState(session: Session | null) {
-  activeSession = session;
+  activateSession(session);
   if (!session) {
-    await commitSnapshot({
-      groups: [],
-      todos: [],
-      connections: [],
-      activity: [],
-      lastSyncedAt: null,
-    });
+    await writeSyncSnapshot(emptySnapshot());
     return;
   }
-  await withOfflineFallback(refreshRemoteSnapshot, getSnapshot);
-  await flushPendingOperations();
+  if (!isBrowserOnline()) return;
+  const epoch = sessionEpoch;
+  // Use the cache for now. Once the login is renewed or rejected, the auth
+  // listener calls this again.
+  if (!(await isLoginValid())) return;
+  try {
+    await claimUnownedCache();
+    // Send first, so that the refresh already includes this device's changes.
+    await flushQueue();
+    if (epoch === sessionEpoch) await purgeExpiredTrash();
+    if (epoch === sessionEpoch) await refreshRemoteSnapshot();
+  } catch (error) {
+    if (!isNetworkError(error)) throw error;
+    console.warn("Live sync is unreachable; using the cached data.", error);
+  }
 }
 
 export function subscribeToRealtime(onInvalidate: () => void) {
@@ -1745,7 +2296,9 @@ export function subscribeToRealtime(onInvalidate: () => void) {
     realtimeRefreshPromise = (async () => {
       await refreshRemoteSnapshot();
       onInvalidate();
-    })().finally(() => {
+    })()
+      .catch((error) => console.warn("Live sync refresh failed; keeping the cached data.", error))
+      .finally(() => {
       realtimeRefreshPromise = null;
       if (realtimeRefreshDirty) {
         realtimeRefreshDirty = false;
@@ -1788,8 +2341,11 @@ export function subscribeToRealtime(onInvalidate: () => void) {
   realtimeChannel.subscribe();
 
   const onOnline = () => {
-    void flushPendingOperations();
-    void refreshRemoteSnapshot().then(onInvalidate);
+    void (async () => {
+      await flushPendingOperations();
+      await refreshRemoteSnapshot();
+      onInvalidate();
+    })().catch((error) => console.warn("Live sync could not refresh after reconnecting.", error));
   };
   window.addEventListener("online", onOnline);
 
@@ -1903,172 +2459,178 @@ function buildTrashPayload(snapshot: SyncCacheSnapshot) {
   return { todos, groups };
 }
 
+function requireGroupName(snapshot: SyncCacheSnapshot, name: string, exceptId?: string) {
+  const normalizedName = normalizeGroupNameForStore(name);
+  if (!normalizedName) {
+    throw new Error("Name is required and must be a non-empty string");
+  }
+  assertNoDuplicateGroupName(snapshot.groups, normalizedName, exceptId);
+  return normalizedName;
+}
+
+function requireGroup(snapshot: SyncCacheSnapshot, id: string) {
+  const group = snapshot.groups.find((item) => item.id === id);
+  if (!group) throw new Error("Group not found.");
+  return group;
+}
+
+function requireTodo(snapshot: SyncCacheSnapshot, id: string) {
+  const todo = snapshot.todos.find((item) => item.id === id);
+  if (!todo) throw new Error("Task not found.");
+  return todo;
+}
+
+function removeGroupLocally(draft: SnapshotDraft, id: string) {
+  const timestamp = nowIso();
+  draft.groups = draft.groups.filter((group) => group.id !== id);
+  draft.todos = draft.todos.map((todo) =>
+    todo.group_id === id && !todo.deleted_at
+      ? { ...todo, deleted_at: timestamp, updated_at: timestamp }
+      : todo
+  );
+  draft.connections = buildConnectionsFromSnapshotDraft(draft);
+}
+
+// updated_at is left alone: it has to stay the server's version of the row for
+// later edits to be compared against.
+function withPositions<T extends { id: string; position: number }>(
+  rows: T[],
+  items: { id: string; position: number }[]
+) {
+  const positions = new Map(items.map((item) => [item.id, item.position]));
+  return rows.map((row) =>
+    positions.has(row.id) ? { ...row, position: positions.get(row.id)! } : row
+  );
+}
+
+function replaceTodoLocally(draft: SnapshotDraft, next: Todo) {
+  draft.todos = draft.todos.map((todo) => (todo.id === next.id ? next : todo));
+  draft.connections = buildConnectionsFromSnapshotDraft(draft);
+}
+
 export const syncedGroupsApi = {
   list: async () => (await maybeRefreshRemote()).groups,
   get: async (id: string) => (await maybeRefreshRemote()).groups.find((group) => group.id === id) ?? null,
-  create: async (name: string) =>
-    withOfflineFallback(
+  create: async (name: string) => {
+    // Shared by both paths: if the server saved the group but its answer got
+    // lost, the queued retry recognises it instead of creating a second one.
+    const id = crypto.randomUUID();
+    return withOfflineFallback(
       async () => {
-        const normalizedName = normalizeGroupNameForStore(name);
-        if (!normalizedName) {
-          throw new Error("Name is required and must be a non-empty string");
-        }
-        const snapshot = await getSnapshot();
-        assertNoDuplicateGroupName(snapshot.groups, normalizedName);
-        const group = await createGroupRemote(normalizedName);
-        await mutateSnapshot((snapshot) => {
-          snapshot.groups = [...snapshot.groups, group].sort((a, b) => a.position - b.position);
+        const normalizedName = requireGroupName(await getSnapshot(), name);
+        const group = await createGroupRemote(normalizedName, id);
+        await mutateSnapshot((draft) => {
+          draft.groups = [...draft.groups.filter((item) => item.id !== id), group].sort(
+            (a, b) => a.position - b.position
+          );
         });
         return group;
       },
       async () => {
-        const normalizedName = normalizeGroupNameForStore(name);
-        if (!normalizedName) {
-          throw new Error("Name is required and must be a non-empty string");
-        }
         const snapshot = await getSnapshot();
-        assertNoDuplicateGroupName(snapshot.groups, normalizedName);
+        const normalizedName = requireGroupName(snapshot, name);
+        const timestamp = nowIso();
         const group: Group = {
-          id: crypto.randomUUID(),
+          id,
           name: normalizedName,
           position: snapshot.groups.length,
-          created_at: nowIso(),
-          updated_at: nowIso(),
+          created_at: timestamp,
+          updated_at: timestamp,
         };
-        await mutateSnapshot((snapshot) => {
-          snapshot.groups.push(group);
-          appendLocalActivity(snapshot, {
+        await mutateSnapshot((draft) => {
+          draft.groups.push(group);
+          appendLocalActivity(draft, {
             entityType: "group",
             entityId: group.id,
             action: "queued_create",
             summary: `Queued creation of group "${normalizedName}" while offline.`,
           });
         });
-        await queueOperation({
-          kind: "group.create",
-          payload: { id: group.id, name: normalizedName },
-        });
+        await queueOperation({ kind: "group.create", payload: { id, name: normalizedName } });
         return group;
       }
-    ),
+    );
+  },
   update: async (id: string, name: string) =>
     withOfflineFallback(
       async () => {
-        const normalizedName = normalizeGroupNameForStore(name);
-        if (!normalizedName) {
-          throw new Error("Name is required and must be a non-empty string");
-        }
         const snapshot = await getSnapshot();
-        const current = snapshot.groups.find((group) => group.id === id);
-        if (!current) throw new Error("Group not found.");
-        assertNoDuplicateGroupName(snapshot.groups, normalizedName, id);
-        await updateGroupRemote(id, normalizedName);
-        const refreshed = await getSnapshot();
-        const latest = refreshed.groups.find((group) => group.id === id);
-        if (!latest) throw new Error("Group not found.");
-        const next = { ...latest, name: normalizedName, updated_at: nowIso() };
+        const current = requireGroup(snapshot, id);
+        const normalizedName = requireGroupName(snapshot, name, id);
+        const updatedAt = await updateGroupRemote(id, normalizedName);
+        const next = { ...current, name: normalizedName, updated_at: updatedAt };
         await mutateSnapshot((draft) => {
           draft.groups = draft.groups.map((group) => (group.id === id ? next : group));
         });
         return next;
       },
       async () => {
-        const normalizedName = normalizeGroupNameForStore(name);
-        if (!normalizedName) {
-          throw new Error("Name is required and must be a non-empty string");
-        }
         const snapshot = await getSnapshot();
-        const current = snapshot.groups.find((group) => group.id === id);
-        if (!current) throw new Error("Group not found.");
-        assertNoDuplicateGroupName(snapshot.groups, normalizedName, id);
-        const updatedAt = nowIso();
+        const current = requireGroup(snapshot, id);
+        const normalizedName = requireGroupName(snapshot, name, id);
+        const next = { ...current, name: normalizedName, updated_at: nowIso() };
         await mutateSnapshot((draft) => {
-          draft.groups = draft.groups.map((group) =>
-            group.id === id ? { ...group, name: normalizedName, updated_at: updatedAt } : group
-          );
+          draft.groups = draft.groups.map((group) => (group.id === id ? next : group));
         });
-        await queueOperation({
-          kind: "group.update",
-          payload: { id, name: normalizedName, baseUpdatedAt: current.updated_at },
-        });
-        return { ...current, name: normalizedName, updated_at: updatedAt };
+        await queueOperation(
+          { kind: "group.update", payload: { id, name: normalizedName } },
+          { table: "groups", updatedAt: current.updated_at }
+        );
+        return next;
       }
     ),
   delete: async (id: string) =>
     withOfflineFallback(
       async () => {
         await remoteGroupDelete(id);
-        const timestamp = nowIso();
-        await mutateSnapshot((snapshot) => {
-          snapshot.groups = snapshot.groups.filter((group) => group.id !== id);
-          snapshot.todos = snapshot.todos.map((todo) =>
-            todo.group_id === id ? { ...todo, deleted_at: timestamp, updated_at: timestamp } : todo
-          );
-          snapshot.connections = snapshot.connections
-            .map((connection) => {
-              const items = connection.items.filter((item) =>
-                snapshot.todos.some((todo) => todo.id === item.todo_id && todo.group_id !== id)
-              );
-              return {
-                ...connection,
-                items,
-                progress: buildConnectionProgress(connection.kind, items),
-                is_fully_complete: items.length > 0 && items.every((item) => item.is_completed === 1),
-              };
-            })
-            .filter((connection) => connection.items.length >= 2);
-        });
+        await mutateSnapshot((draft) => removeGroupLocally(draft, id));
       },
       async () => {
-        const timestamp = nowIso();
-        const snapshot = await getSnapshot();
-        const baseUpdatedAt = snapshot.groups.find((group) => group.id === id)?.updated_at;
-        await mutateSnapshot((draft) => {
-          draft.groups = draft.groups.filter((group) => group.id !== id);
-          draft.todos = draft.todos.map((todo) =>
-            todo.group_id === id ? { ...todo, deleted_at: timestamp, updated_at: timestamp } : todo
-          );
-        });
-        await queueOperation({
-          kind: "group.delete",
-          payload: { id, baseUpdatedAt },
-        });
+        const updatedAt = (await getSnapshot()).groups.find((group) => group.id === id)?.updated_at;
+        await mutateSnapshot((draft) => removeGroupLocally(draft, id));
+        await queueOperation({ kind: "group.delete", payload: { id } }, { table: "groups", updatedAt });
       }
     ),
-  reorder: async (items: { id: string; position: number }[]) =>
-    withOfflineFallback(
+  reorder: async (items: { id: string; position: number }[]) => {
+    const reorderLocally = () =>
+      mutateSnapshot((draft) => {
+        draft.groups = withPositions(draft.groups, items).sort((a, b) => a.position - b.position);
+      });
+    return withOfflineFallback(
       async () => {
-        await reorderGroupsRemote(items);
-        const updatedAt = nowIso();
-        await mutateSnapshot((snapshot) => {
-          const positions = new Map(items.map((item) => [item.id, item.position]));
-          snapshot.groups = snapshot.groups
-            .map((group) => ({
-              ...group,
-              position: positions.get(group.id) ?? group.position,
-              updated_at: positions.has(group.id) ? updatedAt : group.updated_at,
-            }))
-            .sort((a, b) => a.position - b.position);
-        });
+        await reorderRemote("groups", items);
+        await reorderLocally();
       },
       async () => {
-        await mutateSnapshot((snapshot) => {
-          const positions = new Map(items.map((item) => [item.id, item.position]));
-          snapshot.groups = snapshot.groups
-            .map((group) => ({
-              ...group,
-              position: positions.get(group.id) ?? group.position,
-              updated_at: nowIso(),
-            }))
-            .sort((a, b) => a.position - b.position);
-        });
-        await queueOperation({
-          kind: "group.reorder",
-          payload: { items },
-        });
+        await reorderLocally();
+        await queueOperation({ kind: "group.reorder", payload: { items } });
       }
-    ),
+    );
+  },
 };
+
+/** Validates and normalises an edit the same way online and offline. */
+function prepareTodoChanges(snapshot: SyncCacheSnapshot, current: Todo, data: Record<string, unknown>) {
+  const changes: Record<string, unknown> = { ...data };
+  if ("high_priority" in changes) {
+    changes.high_priority = changes.high_priority ? 1 : 0;
+  }
+  if ("recurrence_rule" in changes) {
+    changes.recurrence_enabled = changes.recurrence_rule ? 1 : 0;
+  }
+  if ("reminder_at" in changes && !("next_occurrence_at" in changes) && current.next_occurrence_at) {
+    // The user picked a new schedule, so the dismissed occurrence is obsolete.
+    changes.next_occurrence_at = null;
+  }
+  if ("title" in changes && changes.title !== undefined) {
+    if (typeof changes.title !== "string" || !changes.title.trim()) {
+      throw new Error("Title must be a non-empty string");
+    }
+    changes.title = normalizeTodoTitleForStore(changes.title);
+    assertNoDuplicateTodoTitle(snapshot.todos, current.group_id, changes.title as string, current.id);
+  }
+  return changes;
+}
 
 export const syncedTodosApi = {
   list: async (groupId: string) => (await maybeRefreshRemote()).todos.filter((todo) => todo.group_id === groupId),
@@ -2078,31 +2640,31 @@ export const syncedTodosApi = {
     title: string,
     description?: string,
     options?: Record<string, unknown>
-  ) =>
-    withOfflineFallback(
+  ) => {
+    const id = crypto.randomUUID();
+    const requireTitle = (snapshot: SyncCacheSnapshot) => {
+      const normalizedTitle = normalizeTodoTitleForStore(title);
+      if (!normalizedTitle) {
+        throw new Error("Title is required and must be a non-empty string");
+      }
+      assertNoDuplicateTodoTitle(snapshot.todos, groupId, normalizedTitle);
+      return normalizedTitle;
+    };
+    return withOfflineFallback(
       async () => {
-        const normalizedTitle = normalizeTodoTitleForStore(title);
-        if (!normalizedTitle) {
-          throw new Error("Title is required and must be a non-empty string");
-        }
-        const snapshot = await getSnapshot();
-        assertNoDuplicateTodoTitle(snapshot.todos, groupId, normalizedTitle);
-        const todo = await createTodoRemote(groupId, normalizedTitle, description, options);
+        const normalizedTitle = requireTitle(await getSnapshot());
+        const todo = await createTodoRemote(groupId, normalizedTitle, description, options, id);
         await mutateSnapshot((draft) => {
-          draft.todos.push(todo);
+          draft.todos = [...draft.todos.filter((item) => item.id !== id), todo];
         });
         return todo;
       },
       async () => {
         const snapshot = await getSnapshot();
-        const normalizedTitle = normalizeTodoTitleForStore(title);
-        if (!normalizedTitle) {
-          throw new Error("Title is required and must be a non-empty string");
-        }
-        assertNoDuplicateTodoTitle(snapshot.todos, groupId, normalizedTitle);
-        const groupTodos = snapshot.todos.filter((todo) => todo.group_id === groupId && !todo.deleted_at);
+        const normalizedTitle = requireTitle(snapshot);
+        const timestamp = nowIso();
         const todo: Todo = {
-          id: crypto.randomUUID(),
+          id,
           group_id: groupId,
           title: normalizedTitle,
           description: description ?? null,
@@ -2113,10 +2675,10 @@ export const syncedTodosApi = {
           next_occurrence_at: null,
           is_completed: 0,
           completed_at: null,
-          position: groupTodos.length,
+          position: snapshot.todos.filter((item) => item.group_id === groupId && !item.deleted_at).length,
           deleted_at: null,
-          created_at: nowIso(),
-          updated_at: nowIso(),
+          created_at: timestamp,
+          updated_at: timestamp,
         };
         await mutateSnapshot((draft) => {
           draft.todos.push(todo);
@@ -2129,215 +2691,111 @@ export const syncedTodosApi = {
         });
         await queueOperation({
           kind: "todo.create",
-          payload: { id: todo.id, groupId, title: normalizedTitle, description, options },
+          payload: { id, groupId, title: normalizedTitle, description, options },
         });
         return todo;
       }
-    ),
+    );
+  },
   update: async (id: string, data: Record<string, unknown>) =>
     withOfflineFallback(
       async () => {
-        const normalizedData: Record<string, unknown> = { ...data };
-        if ("high_priority" in normalizedData) {
-          normalizedData.high_priority = normalizedData.high_priority ? 1 : 0;
-        }
         const snapshot = await getSnapshot();
-        const current = snapshot.todos.find((todo) => todo.id === id);
-        if (!current) throw new Error("Task not found.");
-        if ("title" in normalizedData && normalizedData.title !== undefined) {
-          if (typeof normalizedData.title !== "string" || !normalizedData.title.trim()) {
-            throw new Error("Title must be a non-empty string");
-          }
-          normalizedData.title = normalizeTodoTitleForStore(normalizedData.title);
-          assertNoDuplicateTodoTitle(
-            snapshot.todos,
-            current.group_id,
-            normalizedData.title as string,
-            id
-          );
-        }
-        await updateTodoRemote(id, normalizedData);
-        const next: Todo = {
-          ...current,
-          ...normalizedData,
-          recurrence_enabled:
-            "recurrence_rule" in normalizedData
-              ? normalizedData.recurrence_rule
-                ? 1
-                : 0
-              : current.recurrence_enabled,
-          updated_at: nowIso(),
-        };
-        await mutateSnapshot((draft) => {
-          draft.todos = draft.todos.map((todo) => (todo.id === id ? next : todo));
-          draft.connections = buildConnectionsFromSnapshotDraft(draft);
-        });
-        return next;
-      },
-      async () => {
-        const normalizedData: Record<string, unknown> = { ...data };
-        if ("high_priority" in normalizedData) {
-          normalizedData.high_priority = normalizedData.high_priority ? 1 : 0;
-        }
-        const snapshot = await getSnapshot();
-        const current = snapshot.todos.find((todo) => todo.id === id);
-        if (!current) throw new Error("Task not found.");
-        if ("title" in normalizedData && normalizedData.title !== undefined) {
-          if (typeof normalizedData.title !== "string" || !normalizedData.title.trim()) {
-            throw new Error("Title must be a non-empty string");
-          }
-          normalizedData.title = normalizeTodoTitleForStore(normalizedData.title);
-          assertNoDuplicateTodoTitle(
-            snapshot.todos,
-            current.group_id,
-            normalizedData.title as string,
-            id
-          );
-        }
-        const next: Todo = {
-          ...current,
-          ...normalizedData,
-          recurrence_enabled:
-            "recurrence_rule" in normalizedData
-              ? normalizedData.recurrence_rule
-                ? 1
-                : 0
-              : current.recurrence_enabled,
-          updated_at: nowIso(),
-        };
-        await mutateSnapshot((draft) => {
-          draft.todos = draft.todos.map((todo) => (todo.id === id ? next : todo));
-        });
-        await queueOperation({
-          kind: "todo.update",
-          payload: { id, data: normalizedData, baseUpdatedAt: current.updated_at },
-        });
-        return next;
-      }
-    ),
-  acknowledgeReminder: async (id: string) => syncedTodosApi.update(id, { reminder_at: null }),
-  toggleComplete: async (id: string) =>
-    withOfflineFallback(
-      async () => {
-        await toggleTodoRemote(id);
-        const snapshot = await getSnapshot();
-        const current = snapshot.todos.find((todo) => todo.id === id);
-        if (!current) throw new Error("Task not found.");
-        const nextCompleted = current.is_completed === 1 ? 0 : 1;
-        const next = {
-          ...current,
-          is_completed: nextCompleted,
-          completed_at: nextCompleted ? nowIso() : null,
-          updated_at: nowIso(),
-        };
-        await mutateSnapshot((draft) => {
-          draft.todos = draft.todos.map((todo) => (todo.id === id ? next : todo));
-          draft.connections = buildConnectionsFromSnapshotDraft(draft);
-        });
+        const changes = prepareTodoChanges(snapshot, requireTodo(snapshot, id), data);
+        const next = await updateTodoRemote(id, changes);
+        await mutateSnapshot((draft) => replaceTodoLocally(draft, next));
         return next;
       },
       async () => {
         const snapshot = await getSnapshot();
-        const current = snapshot.todos.find((todo) => todo.id === id);
-        if (!current) throw new Error("Task not found.");
-        const nextCompleted = current.is_completed === 1 ? 0 : 1;
-        const next = {
-          ...current,
-          is_completed: nextCompleted,
-          completed_at: nextCompleted ? nowIso() : null,
-          updated_at: nowIso(),
-        };
-        await mutateSnapshot((draft) => {
-          draft.todos = draft.todos.map((todo) => (todo.id === id ? next : todo));
-        });
-        await queueOperation({
-          kind: "todo.toggleComplete",
-          payload: { id, baseUpdatedAt: current.updated_at },
-        });
+        const current = requireTodo(snapshot, id);
+        const changes = prepareTodoChanges(snapshot, current, data);
+        const next: Todo = { ...current, ...changes, updated_at: nowIso() };
+        await mutateSnapshot((draft) => replaceTodoLocally(draft, next));
+        await queueOperation(
+          { kind: "todo.update", payload: { id, data: changes } },
+          { table: "todos", updatedAt: current.updated_at }
+        );
         return next;
       }
     ),
-  delete: async (id: string) =>
-    withOfflineFallback(
+  acknowledgeReminder: async (id: string) =>
+    syncedTodosApi.update(id, reminderAckChanges(requireTodo(await getSnapshot(), id))),
+  toggleComplete: async (id: string) => {
+    // Decided from what the user sees, not from what the server has by then.
+    const completed = requireTodo(await getSnapshot(), id).is_completed !== 1;
+    return withOfflineFallback(
+      async () => {
+        const next = await setTodoCompletionRemote(id, completed);
+        await mutateSnapshot((draft) => replaceTodoLocally(draft, next));
+        return next;
+      },
+      async () => {
+        const snapshot = await getSnapshot();
+        const current = requireTodo(snapshot, id);
+        if (completed) assertNotBlocked(snapshot, id);
+        const changes = completionChanges(current, completed, isInConnection(snapshot, id));
+        const next: Todo = { ...current, ...changes, updated_at: nowIso() };
+        await mutateSnapshot((draft) => replaceTodoLocally(draft, next));
+        await queueOperation(
+          { kind: "todo.toggleComplete", payload: { id, completed, changes } },
+          { table: "todos", updatedAt: current.updated_at }
+        );
+        return next;
+      }
+    );
+  },
+  delete: async (id: string) => {
+    const deleteLocally = () =>
+      mutateSnapshot((draft) => {
+        const timestamp = nowIso();
+        draft.todos = draft.todos.map((todo) =>
+          todo.id === id ? { ...todo, deleted_at: timestamp, updated_at: timestamp } : todo
+        );
+        draft.connections = buildConnectionsFromSnapshotDraft(draft);
+      });
+    return withOfflineFallback(
       async () => {
         await deleteTodoRemote(id);
-        const timestamp = nowIso();
-        await mutateSnapshot((draft) => {
-          draft.todos = draft.todos.map((todo) =>
-            todo.id === id ? { ...todo, deleted_at: timestamp, updated_at: timestamp } : todo
-          );
-          draft.connections = draft.connections
-            .map((connection) => {
-              const items = connection.items.filter((item) => item.todo_id !== id);
-              return {
-                ...connection,
-                items,
-                progress: buildConnectionProgress(connection.kind, items),
-                is_fully_complete: items.length > 0 && items.every((item) => item.is_completed === 1),
-              };
-            })
-            .filter((connection) => connection.items.length >= 2);
-        });
+        await deleteLocally();
       },
       async () => {
-        const timestamp = nowIso();
-        const snapshot = await getSnapshot();
-        const baseUpdatedAt = snapshot.todos.find((todo) => todo.id === id)?.updated_at;
-        await mutateSnapshot((draft) => {
-          draft.todos = draft.todos.map((todo) =>
-            todo.id === id ? { ...todo, deleted_at: timestamp, updated_at: timestamp } : todo
-          );
-          draft.connections = draft.connections
-            .map((connection) => ({
-              ...connection,
-              items: connection.items.filter((item) => item.todo_id !== id),
-            }))
-            .filter((connection) => connection.items.length >= 2);
-        });
-        await queueOperation({
-          kind: "todo.delete",
-          payload: { id, baseUpdatedAt },
-        });
+        const updatedAt = (await getSnapshot()).todos.find((todo) => todo.id === id)?.updated_at;
+        await deleteLocally();
+        await queueOperation({ kind: "todo.delete", payload: { id } }, { table: "todos", updatedAt });
       }
-    ),
-  reorder: async (items: { id: string; position: number }[]) =>
-    withOfflineFallback(
+    );
+  },
+  reorder: async (items: { id: string; position: number }[]) => {
+    const reorderLocally = () =>
+      mutateSnapshot((draft) => {
+        draft.todos = withPositions(draft.todos, items);
+      });
+    return withOfflineFallback(
       async () => {
-        await reorderTodosRemote(items);
-        const updatedAt = nowIso();
-        await mutateSnapshot((draft) => {
-          const positions = new Map(items.map((item) => [item.id, item.position]));
-          draft.todos = draft.todos.map((todo) =>
-            positions.has(todo.id)
-              ? { ...todo, position: positions.get(todo.id)!, updated_at: updatedAt }
-              : todo
-          );
-        });
+        await reorderRemote("todos", items);
+        await reorderLocally();
       },
       async () => {
-        await mutateSnapshot((draft) => {
-          const positions = new Map(items.map((item) => [item.id, item.position]));
-          draft.todos = draft.todos.map((todo) =>
-            positions.has(todo.id)
-              ? { ...todo, position: positions.get(todo.id)!, updated_at: nowIso() }
-              : todo
-          );
-        });
-        await queueOperation({
-          kind: "todo.reorder",
-          payload: { items },
-        });
+        await reorderLocally();
+        await queueOperation({ kind: "todo.reorder", payload: { items } });
       }
-    ),
+    );
+  },
 };
 
 export const syncedConnectionsApi = {
   list: async () => (await maybeRefreshRemote()).connections,
   get: async (id: string) => (await maybeRefreshRemote()).connections.find((connection) => connection.id === id) ?? null,
-  create: async (todoIds: string[], name?: string, kind?: ConnectionKind) =>
+  create: async (
+    todoIds: string[],
+    name?: string,
+    kind?: ConnectionKind,
+    id: string = crypto.randomUUID()
+  ) =>
     withOfflineFallback(
       async () => {
-        const connection = await createConnectionRemote(todoIds, name, kind);
+        const connection = await createConnectionRemote(todoIds, name, kind, id);
         await mutateSnapshot((draft) => {
           const existingIndex = draft.connections.findIndex((item) => item.id === connection.id);
           if (existingIndex >= 0) {
@@ -2359,7 +2817,7 @@ export const syncedConnectionsApi = {
           }
         }
         const connection: Connection = {
-          id: crypto.randomUUID(),
+          id,
           name: name ?? null,
           kind: normalizedKind,
           items: todoIds.map((todoId, index) => {
@@ -2433,7 +2891,7 @@ export const syncedConnectionsApi = {
         await queueOperation({
           kind: "connection.update",
           // No baseUpdatedAt: the cached connection doesn't carry updated_at, and
-          // passing created_at made resolveConflictIfStale treat almost every
+          // passing created_at made the conflict check treat almost every
           // offline rename/kind-change as stale and silently drop it. Without a
           // base timestamp the replay applies the change (last-write-wins).
           payload: { id, data },
@@ -2684,22 +3142,26 @@ export const syncedConnectionsApi = {
         });
         await queueOperation({
           kind: "connection.merge",
-          payload: { fromTodoId, toTodoId },
+          payload: {
+            fromTodoId,
+            toTodoId,
+            keptId: primary.connection.id,
+            mergedId: secondary.connection.id,
+          },
         });
         return merged;
       }
     ),
-  cut: async (connectionId: string, fromTodoId: string, toTodoId: string) =>
-    withOfflineFallback(
-      async () => {
-        const result = await cutConnectionRemote(connectionId, fromTodoId, toTodoId);
-        await fetchRemoteSnapshot();
-        return result;
-      },
-      async () => {
-        throw new Error("Cut is only available while online in sync mode.");
-      }
-    ),
+  cut: async (connectionId: string, fromTodoId: string, toTodoId: string) => {
+    if (!isBrowserOnline()) {
+      throw new Error("Cut is only available while online in sync mode.");
+    }
+    // Has no offline version, so earlier changes are sent first instead.
+    await flushPendingOperations();
+    const result = await cutConnectionRemote(connectionId, fromTodoId, toTodoId);
+    await fetchRemoteSnapshot();
+    return result;
+  },
   reorderItems: async (connectionId: string, todoIds: string[]) =>
     withOfflineFallback(
       async () => {
@@ -2923,9 +3385,7 @@ export const syncedTrashApi = {
       .select("id")
       .eq("group_id", groupId);
     if (groupTodosError) throw groupTodosError;
-    for (const todo of groupTodos ?? []) {
-      await remoteRemoveTodoFromConnection(todo.id as string);
-    }
+    await remoteRemoveTodosFromConnections((groupTodos ?? []).map((todo) => todo.id as string));
     const todosRes = await supabase.from("todos").delete().eq("group_id", groupId);
     if (todosRes.error) throw todosRes.error;
     const groupsRes = await supabase.from("groups").delete().eq("id", groupId);
@@ -2935,11 +3395,21 @@ export const syncedTrashApi = {
   },
   restore: async (id: string) => {
     if (!supabase) throw new Error("Supabase sync is not configured.");
+    const todo = await fetchTodoRow(id);
+    if (!todo) throw new Error("Task not found.");
+    // A task can't be shown without its group, so bring that back as well. The
+    // group's other tasks stay in the trash.
+    const { error: groupError } = await supabase
+      .from("groups")
+      .update({ deleted_at: null, updated_at: nowIso() })
+      .eq("id", todo.group_id)
+      .not("deleted_at", "is", null);
+    if (groupError) throw groupError;
     const { error } = await supabase
       .from("todos")
       .update({ deleted_at: null, updated_at: nowIso() })
       .eq("id", id);
-    if (error) throw error;
+    if (error) throw toRepositoryError("restore the task", error);
     await fetchRemoteSnapshot();
     return (await getSnapshot()).todos.find((todo) => todo.id === id)!;
   },
@@ -2954,11 +3424,9 @@ export const syncedTrashApi = {
     if (!supabase) throw new Error("Supabase sync is not configured.");
     const snapshot = await getSnapshot();
     const deletedIds = snapshot.todos.filter((todo) => !!todo.deleted_at).map((todo) => todo.id);
-    for (const todoId of deletedIds) {
-      await remoteRemoveTodoFromConnection(todoId);
-    }
-    if (deletedIds.length > 0) {
-      const todosRes = await supabase.from("todos").delete().in("id", deletedIds);
+    await remoteRemoveTodosFromConnections(deletedIds);
+    for (const ids of chunk(deletedIds)) {
+      const todosRes = await supabase.from("todos").delete().in("id", ids);
       if (todosRes.error) throw todosRes.error;
     }
     const userId = await requireUserId();

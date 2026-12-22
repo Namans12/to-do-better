@@ -1037,26 +1037,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
     let resumeListener: { remove: () => Promise<void> } | null = null;
     let tauriUnlisten: (() => void) | null = null;
 
+    const openAuthLink = async (url: string, reason: string) => {
+      try {
+        if (!(await handleAuthRedirect(url)) || cancelled) return;
+        await scheduleSyncBootstrap(reason);
+      } catch (error) {
+        console.error(error);
+        if (!cancelled && error instanceof Error) toast.error(error.message, { id: "auth-link" });
+      }
+    };
+
     const setupNativeAppLifecycle = async () => {
       try {
         if (Capacitor.isNativePlatform()) {
-          const launchUrl = await CapacitorApp.getLaunchUrl();
-          if (!cancelled && launchUrl?.url) {
-            const handled = await handleAuthRedirect(launchUrl.url);
-            if (handled) {
-              await scheduleSyncBootstrap("native-launch-url");
-            }
-          }
-
-          urlListener = await CapacitorApp.addListener("appUrlOpen", async ({ url }) => {
-            try {
-              const handled = await handleAuthRedirect(url);
-              if (!cancelled && handled) {
-                await scheduleSyncBootstrap("native-app-url");
-              }
-            } catch (error) {
-              console.error(error);
-            }
+          urlListener = await CapacitorApp.addListener("appUrlOpen", ({ url }) => {
+            void openAuthLink(url, "native-app-url");
           });
 
           resumeListener = await CapacitorApp.addListener("resume", async () => {
@@ -1068,6 +1063,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
               console.error(error);
             }
           });
+
+          const launchUrl = await CapacitorApp.getLaunchUrl();
+          if (!cancelled && launchUrl?.url) await openAuthLink(launchUrl.url, "native-launch-url");
         }
 
         if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
@@ -1083,30 +1081,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
             console.error(error);
           }
 
-          const urls = await getCurrent();
-          if (!cancelled && urls?.length) {
-            for (const url of urls) {
-              const handled = await handleAuthRedirect(url);
-              if (handled) {
-                await scheduleSyncBootstrap("tauri-current-url");
-                break;
-              }
-            }
-          }
-
-          tauriUnlisten = await onOpenUrl(async (urls) => {
-            try {
-              for (const url of urls) {
-                const handled = await handleAuthRedirect(url);
-                if (!cancelled && handled) {
-                  await scheduleSyncBootstrap("tauri-open-url");
-                  break;
-                }
-              }
-            } catch (error) {
-              console.error(error);
-            }
+          tauriUnlisten = await onOpenUrl((urls) => {
+            for (const url of urls) void openAuthLink(url, "tauri-open-url");
           });
+
+          const urls = await getCurrent();
+          if (!cancelled) for (const url of urls ?? []) await openAuthLink(url, "tauri-current-url");
         }
       } catch (error) {
         console.error(error);

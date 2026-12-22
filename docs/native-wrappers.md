@@ -30,8 +30,8 @@ From `frontend/`:
 
 ## Native auth redirect
 
-If you use Supabase magic-link auth inside the Android wrapper, add this redirect URL in Supabase Auth URL configuration:
+For email links to open the Android or desktop app, add this redirect URL in Supabase Auth URL configuration:
 
 - `com.namans.todo://auth/callback`
 
-The wrapped app now listens for that deep link and restores the Supabase session inside the native shell.
+The app registers that address and signs in with the link. It ignores links while someone is signed in, and a link requested in the app only works on the device that asked for it.

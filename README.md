@@ -71,7 +71,7 @@ New under `docs/`:
 
 **Packaging** — Capacitor (Android) · Tauri (desktop)
 
-**Testing** — Vitest (unit) · Playwright (E2E)
+**Testing** — Vitest (unit) · Playwright (E2E) · GitHub Actions runs the unit tests, builds and a vulnerability check on every pull request
 
 ## Prerequisites
 

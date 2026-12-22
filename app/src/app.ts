@@ -9,11 +9,15 @@ import { createActivityRouter } from "./routes/activity.js";
 import { createBackupsRouter } from "./routes/backups.js";
 import { createSyncRouter } from "./routes/sync.js";
 import { createTemplatesRouter } from "./routes/templates.js";
+import { limitBodySize, requireTrustedCaller } from "./lib/requestGuard.js";
 
 type DbOverride = Parameters<typeof createGroupsRouter>[0];
 
-export function createApp(dbOverride?: DbOverride) {
+export function createApp(dbOverride?: DbOverride, options: { allowedHosts?: string[] } = {}) {
   const app = new Hono();
+
+  app.use(requireTrustedCaller(options.allowedHosts));
+  app.use(limitBodySize());
 
   // Health check endpoint
   app.get("/health", (c) => {

@@ -102,9 +102,10 @@ const restGroupsApi = {
     }),
 };
 
-const restTodosApi = {
+export const restTodosApi = {
   list: (groupId: string) =>
     request<Todo[]>(`/groups/${groupId}/todos`),
+  listAll: () => request<Todo[]>("/todos"),
   get: (id: string) => request<Todo>(`/todos/${id}`),
   create: (
     groupId: string,

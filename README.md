@@ -8,15 +8,6 @@ Third and furthest generation of **[`nodes-todo`](https://github.com/Namans12/no
 >
 > It contains **100% of `to-do-updated`'s files** plus 123 more. If you are picking one repo from this family to continue, pick this one.
 
-> ### Check the branches before you start
->
-> `master` (2026-03-24) is the merged trunk. Two branches sit one commit ahead, both from 2026-05-28 and **diverged from each other** — they are not a chain:
->
-> - `best` — 27 files, +2184/−975
-> - `update` — 14 files, +545/−160
->
-> Neither was merged. See [Branches](#branches).
-
 ## What this repo is
 
 Same core product: an offline-first to-do app whose tasks link to each other as nodes in a graph, where completing connected items drives progress on the parent. For the data model and API surface, see the **[canonical README in `nodes-todo`](https://github.com/Namans12/nodes-todo#readme)**.
@@ -127,23 +118,17 @@ npm run tauri dev
 
 ```bash
 cd app && npm test                              # backend unit tests
+cd frontend && npm test                         # sync unit tests
 cd frontend && npx playwright test              # E2E, local
 cd frontend && npx playwright test -c playwright.supabase.config.ts   # E2E, synced
 ```
 
 ## Branches
 
-| Branch | Date | Ahead | Contents |
-|---|---|---|---|
-| `master` *(default)* | 2026-03-24 | — | Merged trunk, includes the TypeScript audit |
-| `best` | 2026-05-28 | +1 | Broad pass — 27 files, +2184/−975 |
-| `update` | 2026-05-28 | +1 | Narrower fix set — 14 files, +545/−160 |
-| `codex/audit-typescript-codebase-for-improvements` | 2026-03-24 | — | Merged into `master` |
-
-`best` and `update` are **siblings, not a sequence** — both branch from `master` on the same day and touch overlapping files. Diff them before merging either:
+`master` is the only long-lived branch. The former `best` branch (2026-05-28) was never merged: it conflicts with `master`, which has since gained its own graph layout sync. Its commit is kept as the tag `archive/best`:
 
 ```bash
-git diff origin/best origin/update
+git diff master...archive/best
 ```
 
 ## Project Structure

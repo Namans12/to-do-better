@@ -1,7 +1,7 @@
 import type { AuthChangeEvent, Session } from "@supabase/supabase-js";
 import { Capacitor } from "@capacitor/core";
-import { syncDebugEnabled } from "./config";
-import { supabase } from "./supabase";
+import { isBrowserOnline, syncDebugEnabled } from "./config";
+import { AUTH_STORAGE_KEY, supabase } from "./supabase";
 
 const NATIVE_AUTH_REDIRECT_URL = "com.namans.todo://auth/callback";
 const EMAIL_OTP_TYPES = new Set([
@@ -12,6 +12,7 @@ const EMAIL_OTP_TYPES = new Set([
   "email_change",
   "email",
 ] as const);
+const SESSION_RENEW_TIMEOUT_MS = 4_000;
 let sessionPromise: Promise<Session | null> | null = null;
 let redirectPromise: Promise<boolean> | null = null;
 
@@ -38,9 +39,9 @@ function getNativeAuthParams(url: string) {
   const hashParams = new URLSearchParams(hash);
   return {
     code: parsed.searchParams.get("code"),
-    token: parsed.searchParams.get("token"),
     tokenHash: parsed.searchParams.get("token_hash") ?? hashParams.get("token_hash"),
     type: parsed.searchParams.get("type") ?? hashParams.get("type"),
+    failed: parsed.searchParams.has("error") || hashParams.has("error"),
   };
 }
 
@@ -54,13 +55,44 @@ export function getAuthRedirectUrl() {
   return isNativeShell() ? NATIVE_AUTH_REDIRECT_URL : window.location.origin;
 }
 
+/**
+ * The saved login, even if it has expired. Renewing it needs the network, but
+ * showing this device's own cached tasks does not. The server still rejects it.
+ */
+function readStoredSession(): Session | null {
+  try {
+    const session = JSON.parse(localStorage.getItem(AUTH_STORAGE_KEY) ?? "null") as Session | null;
+    return session?.user?.id ? session : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function getSyncSession() {
   if (!supabase) return null;
   if (sessionPromise) return sessionPromise;
   sessionPromise = (async () => {
     debugAuthLog("getSession:start");
-    const { data, error } = await supabase.auth.getSession();
-    if (error) throw error;
+    const stored = readStoredSession();
+    if (!isBrowserOnline()) return stored;
+    const request = supabase.auth.getSession();
+    // Renewing an expired login keeps retrying for a long time on a dead
+    // network. Start from the saved one; onAuthStateChange reports the outcome.
+    const result = stored
+      ? await Promise.race([
+          request,
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), SESSION_RENEW_TIMEOUT_MS)),
+        ])
+      : await request;
+    if (!result) return stored;
+    const { data, error } = result;
+    if (error) {
+      // supabase-js removes the saved login when the server rejects it, so one
+      // that is still there only failed to renew.
+      const remaining = readStoredSession();
+      if (remaining) return remaining;
+      throw error;
+    }
     debugAuthLog("getSession:done", { hasSession: !!data.session });
     return data.session;
   })().finally(() => {
@@ -100,33 +132,30 @@ function mapEmailOtpType(type: string | null) {
   return null;
 }
 
+/** Signs in with an email link that opened the app. False if it is not one. */
 export async function handleAuthRedirect(url: string) {
   if (!supabase || !isNativeShell()) return false;
   if (redirectPromise) return redirectPromise;
   redirectPromise = (async () => {
-    const { code, token, tokenHash, type } = getNativeAuthParams(url);
+    const { code, tokenHash, type, failed } = getNativeAuthParams(url);
     debugAuthLog("handleAuthRedirect:start", { hasCode: !!code, hasTokenHash: !!tokenHash, type });
-
-    if (code) {
-      const { error } = await supabase.auth.exchangeCodeForSession(code);
-      if (error) throw error;
-      return true;
-    }
-
     const mappedType = mapEmailOtpType(type);
+    if (!code && !(tokenHash && mappedType) && !failed) return false;
 
-    if (tokenHash && mappedType) {
-      const { error } = await supabase.auth.verifyOtp({
-        token_hash: tokenHash,
-        type: mappedType,
-      });
-      if (error) throw error;
-      return true;
+    // Any website or app can open such a link, so it must not swap the account
+    // under someone who is signed in. This also covers the system handing over
+    // the same link twice.
+    const { data } = await supabase.auth.getSession();
+    if (data.session) return false;
+
+    if (!failed) {
+      const { error } = code
+        ? await supabase.auth.exchangeCodeForSession(code)
+        : await supabase.auth.verifyOtp({ token_hash: tokenHash!, type: mappedType! });
+      if (!error) return true;
+      console.warn("Live sync could not use the sign-in link.", error);
     }
-
-    if (token && mappedType) return false;
-
-    return false;
+    throw new Error("That sign-in link did not work. It may have expired or been used already.");
   })().finally(() => {
     redirectPromise = null;
   });

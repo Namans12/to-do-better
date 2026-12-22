@@ -152,6 +152,16 @@ class Query {
 }
 
 export const supabase = {
+  rpc: async (name: string) => {
+    server.log.push(`rpc ${name}`);
+    const failure = server.fail?.(name, "rpc");
+    if (failure) return { data: null, error: failure };
+    const cutoff = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    server.tables.todos = server.tables.todos!.filter(
+      (row) => !(row.user_id === server.authUser && row.deleted_at && (row.updated_at as string) < cutoff)
+    );
+    return { data: null, error: null };
+  },
   from: (table: string) => new Query(table),
   auth: {
     getSession: async () => ({

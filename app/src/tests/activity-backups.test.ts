@@ -2,11 +2,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import fs from "fs";
 import path from "path";
 import { createTestContext } from "./helpers.js";
+import { dataDir } from "../lib/dataDir.js";
 
 describe("Activity and backups API", () => {
   let ctx: ReturnType<typeof createTestContext>;
-  const backupDir = path.join(process.cwd(), "data", "backups");
-  const templateDir = path.join(process.cwd(), "data", "templates");
+  const backupDir = path.join(dataDir(), "backups");
+  const templateDir = path.join(dataDir(), "templates");
 
   function clearJsonDir(dir: string) {
     if (!fs.existsSync(dir)) return;

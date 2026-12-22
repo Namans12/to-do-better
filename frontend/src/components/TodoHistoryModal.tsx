@@ -50,6 +50,14 @@ export default function TodoHistoryModal({
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  useEffect(() => {
     if (!open) return;
     let cancelled = false;
     const load = async () => {

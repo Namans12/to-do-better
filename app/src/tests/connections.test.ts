@@ -540,6 +540,9 @@ describe("Node Connections API", () => {
       const e = await createTodo(testGroupId, "e");
 
       await createConnection([a.id, b.id, c.id], "Chain 1");
+      // The older chain comes first. Within the same millisecond, which one that
+      // is would be random.
+      await new Promise((resolve) => setTimeout(resolve, 5));
       await createConnection([d.id, e.id], "Chain 2");
 
       const res = await ctx.app.request("/api/connections/merge", {

@@ -107,6 +107,19 @@ cd app && npm run dev        # API on :8080
 cd frontend && npm run dev   # UI
 ```
 
+The API has no login, so it only accepts connections from this computer. To use local mode from another device, you have to opt in, and only on a network you trust: anyone on it can then read and change your tasks.
+
+```bash
+cd app && NODES_ALLOWED_HOSTS=192.168.1.5 npm run dev   # this computer's address on your network
+cd frontend && npm run dev:host                         # then open http://192.168.1.5:3000
+```
+
+| Backend setting | Default | Purpose |
+|---|---|---|
+| `NODES_ALLOWED_HOSTS` | *(none)* | Extra addresses the app may be opened from, separated by commas |
+| `NODES_HOST` | `127.0.0.1` | Address to listen on. Only needed to reach port 8080 directly from another device |
+| `NODES_DATA_DIR` | `app/data` | Folder for the database, backups and templates |
+
 ### Android
 
 ```bash

@@ -60,7 +60,8 @@ export default defineConfig({
       ...mergedEnv,
       VITE_E2E: "true",
     },
-    reuseExistingServer: true,
+    // One that is already running may be in local mode.
+    reuseExistingServer: false,
     timeout: 120_000,
   },
 });

@@ -11,7 +11,7 @@ import { Capacitor } from "@capacitor/core";
 import { App as CapacitorApp } from "@capacitor/app";
 import type { Session } from "@supabase/supabase-js";
 import type { AppSettings, Group, Todo, Connection, View } from "../types";
-import { groupsApi, todosApi, connectionsApi } from "../api/client";
+import { groupsApi, restTodosApi, todosApi, connectionsApi } from "../api/client";
 import { isSupabaseSyncEnabled, syncDebugEnabled } from "../sync/config";
 
 // sync/auth.ts and sync/repository.ts both statically import
@@ -320,6 +320,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   });
   const lastToastAlarmKeyRef = useRef<string | null>(null);
   const todosCacheRef = useRef<Record<string, Todo[]>>({});
+  const uncachedTodosRequestRef = useRef<Promise<void> | null>(null);
   const stateRef = useRef(state);
   const bootstrapPromiseRef = useRef<Promise<void> | null>(null);
   const snapshotHydrationPromiseRef = useRef<Promise<void> | null>(null);
@@ -680,6 +681,34 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setState((s) => ({ ...s, sidebarOpen: open }));
   }, []);
 
+  // Local mode only: the synced mode reads everything from its snapshot.
+  const loadUncachedTodos = useCallback(() => {
+    // Callers overlap at startup, and each answer changes the groups again.
+    return (uncachedTodosRequestRef.current ??= (async () => {
+      const uncached = stateRef.current.groups.filter((group) => !todosCacheRef.current[group.id]);
+      if (uncached.length === 0) return;
+      try {
+        const loaded =
+          uncached.length === 1
+            ? await restTodosApi.list(uncached[0]!.id)
+            : await restTodosApi.listAll();
+        for (const { id } of uncached) {
+          // It may have been opened, and so loaded, in the meantime.
+          todosCacheRef.current[id] ??= loaded.filter((todo) => todo.group_id === id);
+        }
+      } catch {
+        // Best effort: opening a group loads it and reports errors.
+        return;
+      }
+      setState((s) => {
+        const allTodos = buildAllTodosSnapshot(s.groups, s.selectedGroupId, s.todos, todosCacheRef.current);
+        return { ...s, groups: sortGroupsByRecentActivity(s.groups, allTodos), allTodos };
+      });
+    })().finally(() => {
+      uncachedTodosRequestRef.current = null;
+    }));
+  }, []);
+
   const ensureAllTodosLoaded = useCallback(async () => {
     if (isSupabaseSyncEnabled && stateRef.current.session) {
       const snapshot = await readSyncedSnapshot();
@@ -693,19 +722,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       return snapshot.todos;
     }
 
-    const groups = stateRef.current.groups;
-    if (groups.length === 0) return [];
-
-    await Promise.all(
-      groups.map(async (group) => {
-        if (todosCacheRef.current[group.id]) return;
-        try {
-          todosCacheRef.current[group.id] = await todosApi.list(group.id);
-        } catch {
-          // Keep best-effort behavior; visible group fetches still use refreshTodos.
-        }
-      })
-    );
+    if (stateRef.current.groups.length === 0) return [];
+    await loadUncachedTodos();
 
     const currentState = stateRef.current;
     const merged = buildAllTodosSnapshot(
@@ -1156,45 +1174,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (state.groups.length === 0) return;
     if (isSupabaseSyncEnabled) return;
-    let cancelled = false;
-    const warm = async () => {
-      await Promise.all(
-        state.groups.map(async (group) => {
-          if (todosCacheRef.current[group.id]) return;
-          try {
-            const todos = await todosApi.list(group.id);
-            if (!cancelled) {
-              todosCacheRef.current[group.id] = todos;
-              setState((s) => ({
-                ...s,
-                groups: sortGroupsByRecentActivity(
-                  s.groups,
-                  buildAllTodosSnapshot(
-                    s.groups,
-                    s.selectedGroupId,
-                    s.todos,
-                    todosCacheRef.current
-                  )
-                ),
-                allTodos: buildAllTodosSnapshot(
-                  s.groups,
-                  s.selectedGroupId,
-                  s.todos,
-                  todosCacheRef.current
-                ),
-              }));
-            }
-          } catch {
-            // Ignore cache warm failures; regular refresh handles visible state.
-          }
-        })
-      );
-    };
-    warm();
-    return () => {
-      cancelled = true;
-    };
-  }, [state.groups, state.session]);
+    void loadUncachedTodos();
+  }, [state.groups, loadUncachedTodos]);
 
   useEffect(() => {
     if (!isSupabaseSyncEnabled || !state.authReady || state.loading || !state.session) return;

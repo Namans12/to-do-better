@@ -298,6 +298,22 @@ export function createTodosRouter(dbOverride?: DbOverride) {
     return dbOverride ?? getDb();
   }
 
+  // GET /api/todos — List the todos of every group (sorted by position)
+  router.get("/", (c) => {
+    try {
+      const rows = db()
+        .db.select({ todo: todos })
+        .from(todos)
+        .innerJoin(groups, eq(groups.id, todos.group_id))
+        .where(and(isNull(todos.deleted_at), isNull(groups.deleted_at)))
+        .orderBy(asc(todos.group_id), asc(todos.position))
+        .all();
+      return c.json({ data: rows.map((row) => row.todo) });
+    } catch {
+      return c.json({ error: "Internal server error" }, 500);
+    }
+  });
+
   // PATCH /api/todos/reorder — Reorder todos within a group (must be before :id)
   router.patch("/reorder", async (c) => {
     try {
